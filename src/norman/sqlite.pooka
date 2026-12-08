@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Norman's first librarian keeps its cards in SQLite.
+////
+//// `model` binds a typed model to a Sqliter session and derives its SQL
+//// from a key and its columns: the decoder sees the key first, then the
+//// columns in order. Pass a transaction session to bind every operation to
+//// that transaction. Column names are quoted as identifiers and every value
+//// is a bound parameter, so neither can change a statement. See the
+//// `norman` module for a complete program.
+
+module sqlite
+
+import norman.{Compare, OneOf, Query}
+import norman/error as database_error
+import pooka/int
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+/// SQL and codecs for one model. `sqlite.model` builds it from declared
+/// columns; build it yourself only for statements it cannot derive.
+class Mapping(
+  table: String,
+  columns: String,
+  order: String,
+  insert_sql: String,
+  create_sql: String,
+  update_sql: String,
+  delete_sql: String,
+  decode: fn(row.Row) -> Result(a, error.Error),
+  key_column: String,
+  read_key: fn(a) -> key,
+  encode_key: fn(key) -> value.Value,
+  insert_parameters: fn(a) -> value.Parameters,
+  create_parameters: fn(a) -> value.Parameters,
+  update_parameters: fn(a) -> value.Parameters
+)
+
+/// A model over one SQLite table, through a Sqliter session.
+class Table(session: sqliter.Session, mapping: Mapping(a, key)) with norman.Model(
+  a,
+  key,
+  error.Error
+) {
+  /// Start a scoped query from the model itself.
+  where(column: String, value: norman.Value) -> norman.Relation(
+    a,
+    key,
+    error.Error
+  ) {
+    norman.relation(Table(session, mapping)).where(column, value)
+  }
+
+  order(column: String, descending: Bool) -> norman.Relation(
+    a,
+    key,
+    error.Error
+  ) {
+    norman.relation(Table(session, mapping)).order(column, descending)
+  }
+
+  find_by(column: String, value: norman.Value) -> Result(
+    Option(a),
+    error.Error
+  ) {
+    where(column, value).first()
+  }
+
+  all() -> Result(List(a), error.Error) {
+    select(norman.query())
+  }
+
+  find(id: key) -> Result(Option(a), error.Error) {
+    first(norman.equals(norman.query(), mapping.key_column, key_value(id)))
+  }
+
+  insert(model: a) -> Result(Nil, error.Error) {
+    let _ = sqliter.execute(
+      session,
+      mapping.insert_sql,
+      mapping.insert_parameters(model)
+    )?
+    Ok(Nil)
+  }
+
+  create(model: a) -> Result(a, error.Error) {
+    let created = sqliter.query_one(
+      session,
+      mapping.create_sql,
+      mapping.create_parameters(model)
+    )?
+    mapping.decode(created)
+  }
+
+  update(model: a) -> Result(Nil, error.Error) {
+    let _ = sqliter.execute(
+      session,
+      mapping.update_sql,
+      mapping.update_parameters(model)
+    )?
+    Ok(Nil)
+  }
+
+  update_matched(model: a) -> Result(Bool, error.Error) {
+    let rows = sqliter.query(
+      session,
+      mapping.update_sql + " RETURNING 1",
+      mapping.update_parameters(model)
+    )?
+    Ok(rows != [])
+  }
+
+  delete(id: key) -> Result(Nil, error.Error) {
+    let _ = sqliter.execute(
+      session,
+      mapping.delete_sql,
+      value.Positional([mapping.encode_key(id)])
+    )?
+    Ok(Nil)
+  }
+
+  select(query: Query) -> Result(List(a), error.Error) {
+    let #(filter, parameters) = _where(query)
+    let order = _query_order(query, mapping.order)
+    sqliter.query_as(
+      session,
+      "SELECT " + mapping.columns + " FROM " + mapping.table + filter + order + _window(
+        query
+      ),
+      value.Positional(parameters),
+      mapping.decode
+    )
+  }
+
+  first(query: Query) -> Result(Option(a), error.Error) {
+    let size = match query.limit {
+      Some(value) if value <= 0 -> 0
+      _ -> 1
+    }
+    match select(norman.limit(query, size))? {
+      [found, ..] -> Ok(Some(found))
+      [] -> Ok(None)
+    }
+  }
+
+  count(query: Query) -> Result(Int, error.Error) {
+    let #(filter, parameters) = _where(query)
+    let counted = sqliter.query_one(
+      session,
+      "SELECT COUNT(*) FROM (SELECT 1 FROM " + mapping.table + filter + _window(
+        query
+      ) + ") AS norman_count",
+      value.Positional(parameters)
+    )?
+    row.integer(counted, 0)
+  }
+
+  key(model: a) -> key {
+    mapping.read_key(model)
+  }
+
+  key_column() -> String {
+    mapping.key_column
+  }
+
+  key_value(id: key) -> norman.Value {
+    _neutral(mapping.encode_key(id))
+  }
+}
+
+/// Execute an INSERT ... RETURNING statement and decode its generated row.
+/// Bind user values through parameters. Use the same transaction session
+/// when the insertion is part of a larger write.
+insert_returning(
+  session: sqliter.Session,
+  sql: String,
+  parameters: value.Parameters,
+  decode: fn(row.Row) -> Result(a, error.Error)
+) -> Result(a, error.Error) {
+  let row = sqliter.query_one(session, sql, parameters)?
+  decode(row)
+}
+
+/// The lookup key is inserted with new rows and stays fixed on update.
+class Key(
+  column: String,
+  read: fn(a) -> key,
+  encode: fn(key) -> value.Value
+) {
+  /// The database assigns this key, as SQLite does for an INTEGER PRIMARY
+  /// KEY: `create` leaves it out and returns the row with its new key.
+  generated() -> Key(a, key) {
+    _Generated(column, read, encode)
+  }
+
+  is_generated() -> Bool {
+    False
+  }
+}
+
+class _Generated(a, key) is Key(a, key) {
+  new(column: String, read: fn(a) -> key, encode: fn(key) -> value.Value) {
+    super.new(column, read, encode)
+  }
+
+  generated() -> Key(a, key) {
+    _Generated(column, read, encode)
+  }
+
+  is_generated() -> Bool {
+    True
+  }
+}
+
+/// A writable column and its encoder.
+class Column(name: String, bind: fn(a) -> value.Value)
+
+/// A column of a model's default order, ascending unless `descending`.
+class Sort(column: String, descending: Bool)
+
+/// Declare a string lookup key without spelling out its SQLite encoder.
+text_key(column: String, read: fn(a) -> String) -> Key(a, String) {
+  Key(column, read, fn(key) { value.Text(key) })
+}
+
+/// Declare an integer primary key, including keys with a custom column name.
+integer_key(column: String, read: fn(a) -> Int) -> Key(a, Int) {
+  Key(column, read, fn(key) { value.Integer(key) })
+}
+
+/// Declare an integer column.
+integer(column: String, read: fn(a) -> Int) -> Column(a) {
+  Column(column, fn(record) { value.Integer(read(record)) })
+}
+
+/// Map a table with the primary key as its default sort order.
+mapped_table(
+  session: sqliter.Session,
+  name: String,
+  key: Key(a, k),
+  columns: List(Column(a)),
+  decode: fn(row.Row) -> Result(a, error.Error)
+) -> Table(a, k) {
+  model(session, name, key, columns, [Sort(key.column, False)], decode)
+}
+
+/// Bind a portable schema to a SQLite session.
+table(session: sqliter.Session, schema: norman.Schema(a, k)) -> norman.Repository(
+  a,
+  k,
+  error.Error
+) {
+  let column = schema.primary.column
+  let key = Key(column.name, column.extract, fn(id) {
+    _bound(column.encode(id))
+  })
+  let key = match schema.primary.automatic {
+    True -> key.generated()
+    False -> key
+  }
+  let columns = list.map(schema.fields, fn(field) {
+    Column(field.name, fn(record) { _bound(field.encode(record)) })
+  })
+  let order = list.map(schema.order, fn(sort) {
+    Sort(sort.column, sort.descending)
+  })
+  let mapping = model(session, schema.name, key, columns, order, fn(record) {
+    let record = _portable_row(record)?
+    match schema.decode(record) {
+      Ok(decoded) -> Ok(decoded)
+      Error(message) -> Error(_decoding_error(message))
+    }
+  })
+  let select_tail = fn(query) {
+    let #(filters, parameters) = _where(query)
+    #(
+      " FROM " + _identifier(schema.name) + filters + _query_order(
+        query,
+        _order(order)
+      ) + _window(query),
+      parameters
+    )
+  }
+  let projection = norman.ProjectionSource(
+    schema.name,
+    schema.order,
+    list.map(schema.fields, fn(field) { field.name }),
+    fn(kind, left, right) {
+      let #(left_sql, left_values) = _join_side(left)
+      let #(right_sql, right_values) = _join_side(right)
+      let statement = norman.join_sql(
+        kind,
+        left_sql,
+        right_sql,
+        _identifier(left.key),
+        _identifier(right.key),
+        _identifier(left.selected),
+        _identifier(right.selected)
+      )
+      sqliter.query_as(
+        session,
+        statement,
+        value.Positional(list.concat(left_values, right_values)),
+        _portable_row
+      )
+    },
+    fn(query, changes) {
+      let #(filters, parameters) = _where(query)
+      let table = _identifier(schema.name)
+      let #(statement, bindings) = match changes {
+        None -> #("DELETE FROM " + table + filters, parameters)
+        Some(fields) -> {
+          let names = list.map(fields, fn(field) {
+            _identifier(field.column) + " = ?"
+          })
+          let values = list.map(fields, fn(field) { _bound(field.value) })
+          #(
+            "UPDATE " + table + " SET " + string.join(names, ", ") + filters,
+            list.concat(values, parameters)
+          )
+        }
+      }
+      let _ = sqliter.execute(session, statement, value.Positional(bindings))?
+      Ok(Nil)
+    },
+    fn(query, names, distinct) {
+      let #(tail, parameters) = select_tail(query)
+      let selected = string.join(list.map(names, _identifier), ", ")
+      let prefix = match distinct {
+        True -> "SELECT DISTINCT "
+        False -> "SELECT "
+      }
+      let statement = prefix + selected + tail
+      sqliter.query_as(
+        session,
+        statement,
+        value.Positional(parameters),
+        _portable_row
+      )
+    },
+    fn(query, columns, aggregate) {
+      let #(tail, parameters) = select_tail(query)
+      let statement = norman.aggregate_statement(
+        aggregate,
+        list.map(columns, _identifier),
+        tail,
+        "REAL",
+        "INTEGER"
+      )
+      sqliter.query_as(
+        session,
+        statement,
+        value.Positional(parameters),
+        _portable_row
+      )
+    },
+    _decoding_error,
+    fn(message) { error.local(error.Kind.InvalidInput, "project", message) },
+    None
+  )
+  norman.Repository(mapping, projection).with_matched_update(
+    mapping.update_matched
+  ).with_bulk_insert(fn(records) { _insert_many(session, schema, records) }).with_upsert(
+    fn(record) { _upsert(session, schema, mapping, record) }
+  )
+}
+
+// INSERT, or UPDATE every field of the row with the same key.
+_upsert(
+  session: sqliter.Session,
+  schema: norman.Schema(record, key),
+  mapping: Table(record, key),
+  record: record
+) -> Result(record, error.Error) {
+  let key = schema.primary.column
+  let key_name = _identifier(key.name)
+  let names = list.map(schema.fields, fn(field) { _identifier(field.name) })
+  let all = [key_name, ..names]
+  let values = [
+    _bound(key.encode(key.extract(record))),
+    ..list.map(schema.fields, fn(field) { _bound(field.encode(record)) })
+  ]
+  let changes = match names {
+    [] -> [key_name + " = excluded." + key_name]
+    _ -> list.map(names, fn(name) { name + " = excluded." + name })
+  }
+  let statement = "INSERT INTO " + _identifier(schema.name) + " (" + string.join(
+    all,
+    ", "
+  ) +
+  ") VALUES (" + string.join(list.map(all, fn(_) { "?" }), ", ") + ") ON CONFLICT (" + key_name +
+  ") DO UPDATE SET " + string.join(changes, ", ") + " RETURNING " + string.join(
+    all,
+    ", "
+  )
+  let stored = sqliter.query_one(session, statement, value.Positional(values))?
+  mapping.mapping.decode(stored)
+}
+
+_insert_many(
+  session: sqliter.Session,
+  schema: norman.Schema(record, key),
+  records: List(record)
+) -> Result(Nil, error.Error) {
+  let names = match schema.primary.automatic {
+    True -> list.map(schema.fields, fn(field) { field.name })
+    False -> schema.column_names()
+  }
+  let table = _identifier(schema.name)
+  let width = list.length(names)
+  let size = list.length(records)
+  match #(records, width) {
+    #([], _) -> Ok(Nil)
+    #([_], 0) -> {
+      let _ = sqliter.execute(
+        session,
+        "INSERT OR ABORT INTO " + table + " DEFAULT VALUES",
+        value.none()
+      )?
+      Ok(Nil)
+    }
+    _ if norman.bulk_fits(size, width) -> {
+      let bindings = list.flat_map(records, fn(record) {
+        let fields = list.map(schema.fields, fn(field) {
+          _bound(field.encode(record))
+        })
+        let key = schema.primary.column
+        match schema.primary.automatic {
+          True -> fields
+          False -> [_bound(key.encode(key.extract(record))), ..fields]
+        }
+      })
+      let columns = string.join(list.map(names, _identifier), ", ")
+      let marks = "(" + string.join(list.map(names, fn(_) { "?" }), ", ") + ")"
+      let rows = string.join(list.map(records, fn(_) { marks }), ", ")
+      let statement = "INSERT OR ABORT INTO " + table + " (" + columns + ") VALUES " + rows
+      let _ = sqliter.execute(session, statement, value.Positional(bindings))?
+      Ok(Nil)
+    }
+    _ -> Error(
+      error.local(
+        error.Kind.InvalidInput,
+        "insert_many",
+        "Bulk insert exceeds the parameter budget or has no writable columns"
+      )
+    )
+  }
+}
+
+_join_side(side: norman.JoinSide) -> #(String, List(value.Value)) {
+  let #(filters, parameters) = _where(side.query)
+  let order = list.map(side.default_order, fn(sort) {
+    Sort(sort.column, sort.descending)
+  })
+  let names = list.map(list.unique([side.key, side.selected]), _identifier)
+  #(
+    "SELECT " + string.join(names, ", ") + " FROM " + _identifier(side.table) +
+    filters + _query_order(side.query, _order(order)) + _window(side.query),
+    parameters
+  )
+}
+
+_portable_row(record: row.Row) -> Result(norman.Row, error.Error) {
+  let columns = list.try_map(record.columns, fn(entry) {
+    match entry.1 {
+      value.Blob(_) -> Error(
+        _decoding_error(
+          "The portable schema cannot read a SQLite BLOB in " + entry.0
+        )
+      )
+      found -> Ok(#(entry.0, _neutral(found)))
+    }
+  })?
+  Ok(norman.Row(columns))
+}
+
+_decoding_error(message: String) -> error.Error {
+  error.local(error.Kind.Decoding, "decode", message)
+}
+
+/// Declare a text column; use Column directly for other SQLite value types.
+text(column: String, read: fn(a) -> String) -> Column(a) {
+  Column(column, fn(model) { value.Text(read(model)) })
+}
+
+/// Derive routine CRUD statements from a conventional single-key model.
+/// The decoder sees the key first, followed by the declared columns, in order.
+model(
+  session: sqliter.Session,
+  table: String,
+  key: Key(a, k),
+  columns: List(Column(a)),
+  order: List(Sort),
+  decode: fn(row.Row) -> Result(a, error.Error)
+) -> Table(a, k) {
+  let table = _identifier(table)
+  let key_name = _identifier(key.column)
+  let names = list.map(columns, fn(column) { _identifier(column.name) })
+  let selected = string.join([key_name, ..names], ", ")
+  let marks = fn(count: Int) {
+    string.join(list.map(list.range(0, count), fn(_) { "?" }), ", ")
+  }
+  let changes = match names {
+    [] -> key_name + " = " + key_name
+    _ -> list.map(names, fn(column) { column + " = ?" }) |> string.join(", ")
+  }
+  let where = " WHERE " + key_name + " = ?"
+  let fields = fn(record) {
+    list.map(columns, fn(column) { column.bind(record) })
+  }
+  let with_key = fn(record) {
+    value.Positional([key.encode(key.read(record)), ..fields(record)])
+  }
+  let insert_sql = "INSERT INTO " + table + " (" + selected + ") VALUES (" + marks(
+    list.length(names) + 1
+  ) + ")"
+  let #(create_sql, create_parameters) = match #(key.is_generated(), names) {
+    #(True, []) -> #(
+      "INSERT INTO " + table + " DEFAULT VALUES RETURNING " + selected,
+      fn(_) { value.none() }
+    )
+    #(True, _) -> #(
+      "INSERT INTO " + table + " (" + string.join(names, ", ") + ") VALUES (" + marks(
+        list.length(names)
+      ) + ") RETURNING " + selected,
+      fn(record) { value.Positional(fields(record)) }
+    )
+    #(False, _) -> #(insert_sql + " RETURNING " + selected, with_key)
+  }
+  let mapping = Mapping(
+    table,
+    selected,
+    _order(order),
+    insert_sql,
+    create_sql,
+    "UPDATE " + table + " SET " + changes + where,
+    "DELETE FROM " + table + where,
+    decode,
+    key.column,
+    key.read,
+    key.encode,
+    with_key,
+    create_parameters,
+    fn(record) {
+      value.Positional(
+        list.append(fields(record), key.encode(key.read(record)))
+      )
+    }
+  )
+  Table(session, mapping)
+}
+
+_query_order(query: Query, default: String) -> String {
+  match query.order {
+    [] -> default
+    chosen -> _order(list.map(chosen, fn(entry: norman.Order) {
+      Sort(entry.column, entry.descending)
+    }))
+  }
+}
+
+_order(order: List(Sort)) -> String {
+  match order {
+    [] -> ""
+    _ -> " ORDER BY " + string.join(
+      list.map(order, fn(sort) {
+        let direction = match sort.descending {
+          True -> " DESC"
+          False -> " ASC"
+        }
+        _identifier(sort.column) + direction
+      }),
+      ", "
+    )
+  }
+}
+
+// The WHERE clause of a query and its parameters, in order.
+_where(query: Query) -> #(String, List(value.Value)) {
+  let parts: List(#(String, List(value.Value))) = list.map(
+    query.conditions,
+    fn(condition) {
+      match condition {
+        Compare(column, operator, norman.Null()) -> match operator {
+          norman.Operator.NotEqual -> #(
+            _identifier(column) + " IS NOT NULL",
+            []
+          )
+          _ -> #(_identifier(column) + " IS NULL", [])
+        }
+        Compare(column, operator, found) -> #(
+          _identifier(column) + " " + _operator(operator) + " ?",
+          [_bound(found)]
+        )
+        norman.Contains(column, pattern) -> #(
+          _identifier(column) + " LIKE ? ESCAPE '!'",
+          [value.Text(pattern)]
+        )
+        norman.InSubquery(column, plan) -> {
+          let #(statement, bindings) = _subquery(plan)
+          #(_identifier(column) + " IN (" + statement + ")", bindings)
+        }
+        norman.ScalarComparison(column, operator, plan) -> {
+          let #(statement, bindings) = _subquery(plan)
+          #(
+            _identifier(column) + " " + _operator(operator) + " (" + statement + ")",
+            bindings
+          )
+        }
+        norman.Exists(outer, column, plan, negated) -> {
+          // The inner table needs its own name only when it is the outer one.
+          let #(from, inner) = match plan.table == outer {
+            True -> #(
+              _identifier(plan.table) + " AS \"norman_inner\"",
+              "\"norman_inner\""
+            )
+            False -> #(_identifier(plan.table), _identifier(plan.table))
+          }
+          let #(filters, bindings) = _where(plan.query)
+          let link = inner + "." + _identifier(plan.column) + " = " + _identifier(
+            outer
+          ) + "." + _identifier(
+            column
+          )
+          let clause = match filters {
+            "" -> " WHERE " + link
+            found -> found + " AND " + link
+          }
+          let prefix = match negated {
+            True -> "NOT EXISTS (SELECT 1 FROM "
+            False -> "EXISTS (SELECT 1 FROM "
+          }
+          #(prefix + from + clause + ")", bindings)
+        }
+        OneOf(column, values) -> match values {
+          [] -> #("0 = 1", [])
+          _ -> #(
+            _identifier(column) + " IN (" + string.join(
+              list.map(values, fn(_) { "?" }),
+              ", "
+            ) + ")",
+            list.map(values, _bound)
+          )
+        }
+      }
+    }
+  )
+  match parts {
+    [] -> #("", [])
+    _ -> #(
+      " WHERE " + string.join(list.map(parts, fn(part) { part.0 }), " AND "),
+      list.flat_map(parts, fn(part) { part.1 })
+    )
+  }
+}
+
+_subquery(plan: norman.SubqueryPlan) -> #(String, List(value.Value)) {
+  let #(filters, bindings) = _where(plan.query)
+  let order = list.map(plan.default_order, fn(sort) {
+    Sort(sort.column, sort.descending)
+  })
+  #(
+    "SELECT " + _identifier(plan.column) + " FROM " + _identifier(plan.table) + filters +
+    _query_order(plan.query, _order(order)) + _window(plan.query),
+    bindings
+  )
+}
+
+_window(query: Query) -> String {
+  match #(query.limit, query.offset) {
+    #(None, 0) -> ""
+    #(None, skip) -> " LIMIT -1 OFFSET " + int.to_string(skip)
+    #(Some(count), 0) -> " LIMIT " + int.to_string(count)
+    #(Some(count), skip) -> " LIMIT " + int.to_string(count) + " OFFSET " + int.to_string(
+      skip
+    )
+  }
+}
+
+_operator(operator: norman.Operator) -> String {
+  match operator {
+    norman.Operator.Equal -> "="
+    norman.Operator.NotEqual -> "<>"
+    norman.Operator.Less -> "<"
+    norman.Operator.LessOrEqual -> "<="
+    norman.Operator.Greater -> ">"
+    norman.Operator.GreaterOrEqual -> ">="
+    norman.Operator.Like -> "LIKE"
+  }
+}
+
+_bound(found: norman.Value) -> value.Value {
+  match found {
+    norman.Integer(number) -> value.Integer(number)
+    norman.Real(number) -> value.Real(number)
+    norman.Text(text) -> value.Text(text)
+    norman.Boolean(True) -> value.Integer(1)
+    norman.Boolean(False) -> value.Integer(0)
+    _ -> value.Null()
+  }
+}
+
+_neutral(found: value.Value) -> norman.Value {
+  match found {
+    value.Integer(number) -> norman.Integer(number)
+    value.Real(number) -> norman.Real(number)
+    value.Text(text) -> norman.Text(text)
+    _ -> norman.Null()
+  }
+}
+
+_identifier(name: String) -> String {
+  "\"" + string.replace(name, "\"", "\"\"") + "\""
+}
+
+/// Bind repositories to the callback's reserved session so they share the write.
+transaction(
+  connection: sqliter.Connection,
+  work: fn(sqliter.Session) -> Result(a, b)
+) -> Result(a, sqliter.ScopeError(b)) {
+  sqliter.transaction(
+    connection,
+    sqliter.TransactionMode.Immediate,
+    fn(session) { work(session) }
+  )
+}
+
+/// Expose the transaction handle for callers that need nested savepoints.
+transaction_with(
+  connection: sqliter.Connection,
+  mode: sqliter.TransactionMode,
+  work: fn(sqliter.Transaction) -> Result(a, b)
+) -> Result(a, sqliter.ScopeError(b)) {
+  sqliter.transaction(connection, mode, work)
+}
+
+/// A failed callback rolls back the savepoint without discarding the transaction.
+savepoint(
+  scope: sqliter.Transaction,
+  work: fn(sqliter.Transaction) -> Result(a, b)
+) -> Result(a, sqliter.ScopeError(b)) {
+  sqliter.savepoint(scope, work)
+}
+
+/// SQLite uses serializable isolation with its default connection settings.
+transaction_isolated(
+  connection: sqliter.Connection,
+  isolation: norman.Isolation,
+  work: fn(sqliter.Transaction) -> Result(a, b)
+) -> Result(a, sqliter.ScopeError(b)) {
+  match isolation {
+    norman.Isolation.Default | norman.Isolation.Serializable ->
+    transaction_with(connection, sqliter.TransactionMode.Immediate, work)
+    _ -> Error(sqliter.ScopeError(
+      None,
+      Some(error.local(
+        error.Kind.Unsupported,
+        "transaction",
+        "SQLite does not support this transaction isolation level"
+      )),
+      None
+    ))
+  }
+}
+
+/// Classify a SQLiter failure without losing its result codes or offset.
+database_failure(problem: error.Error) -> database_error.Failure(error.Error) {
+  let kind = match problem.kind {
+    error.Kind.Closed | error.Kind.ConnectionBusy | error.Kind.BackendUnavailable -> database_error.Kind.Connection
+    error.Kind.InvalidTransaction -> database_error.Kind.Transaction
+    error.Kind.InvalidInput -> database_error.Kind.InvalidQuery
+    error.Kind.InvalidBinding -> database_error.Kind.Encode
+    error.Kind.Decoding | error.Kind.Cardinality -> database_error.Kind.Decode
+    error.Kind.Unsupported -> database_error.Kind.Unsupported
+    error.Kind.Sqlite -> match problem.code {
+      Some(code) if code % 256 == 19 -> database_error.Kind.Constraint
+      Some(code) if code % 256 == 5 || code % 256 == 6 || code % 256 == 14 -> database_error.Kind.Connection
+      _ -> database_error.Kind.Query
+    }
+  }
+  database_error.Failure(kind, problem.message, problem)
+}
+
+/// Report the complete transaction, including commit or rollback.
+observed_transaction(
+  connection: sqliter.Connection,
+  report: fn(norman.Event) -> Nil,
+  work: fn(sqliter.Session) -> Result(a, b)
+) -> Result(a, sqliter.ScopeError(b)) {
+  norman.observe_operation("sqlite", "transaction", report, fn() {
+    transaction(connection, work)
+  })
+}

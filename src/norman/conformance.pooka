@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The exam every adapter sits before it may shelve a single book.
+////
+//// These checks hold every Norman adapter to the same behaviour: typed
+//// CRUD, NULL values, generated keys, transactions, queries and relations.
+//// An adapter's test suite builds `Author` and `Book` models over two fresh
+//// tables and hands them to each check through a `Harness`:
+////
+////     authors (id generated integer key, name text not null)
+////     books   (id generated integer key, title text not null,
+////              subtitle text null, pages integer not null,
+////              author_id integer not null references authors (id))
+////
+//// Each check returns `Ok(Nil)` or `Error` naming what it expected. The
+//// SQLite adapter's harness, in Norman's `test/conformance.spec.pooka`, is
+//// the pattern to follow.
+
+module conformance
+
+import norman.{Model}
+import pooka/list
+import pooka/result
+
+/// An author: the parent table of the checks.
+class Author(id: Int, name: String)
+
+/// A book, with an optional subtitle: the child table of the checks.
+class Book(
+  id: Int,
+  title: String,
+  subtitle: Option(String),
+  pages: Int,
+  author_id: Int
+)
+
+/// The two models, bound to one session. `transaction` runs work against
+/// models bound to a transaction on the same database, committing when the
+/// work succeeds and rolling back when it fails, and returns the work's
+/// result.
+class Shelf(
+  authors: Model(Author, Int, e),
+  books: Model(Book, Int, e),
+  transaction: fn(fn(Shelf(e)) -> Result(Nil, String)) -> Result(Nil, String)
+)
+
+/// What an adapter supplies. `fresh` runs a check against a shelf over new,
+/// empty tables. `describe` turns the adapter's error into text.
+class Harness(
+  fresh: fn(fn(Shelf(e)) -> Result(Nil, String)) -> Result(Nil, String),
+  describe: fn(e) -> String
+)
+
+/// Every check, by name, with its outcome.
+all(harness: Harness(e)) -> List(#(String, Result(Nil, String))) {
+  [
+    #("typed CRUD", crud(harness)),
+    #("NULL values", nulls(harness)),
+    #("generated keys", generated_keys(harness)),
+    #("transactions", transactions(harness)),
+    #("queries", queries(harness)),
+    #("relations", relations(harness))
+  ]
+}
+
+/// Insert, find, list, update and delete keep every typed value.
+crud(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    try(shelf.authors.insert(Author(1, "Mary Shelley")))?
+    let book = Book(1, "Frankenstein", Some("The Modern Prometheus"), 280, 1)
+    try(shelf.books.insert(book))?
+    expect(
+      try(shelf.books.find(1))? == Some(book),
+      "find returns the inserted book"
+    )?
+    expect(try(shelf.books.all())? == [book], "all lists the inserted book")?
+    expect(
+      try(shelf.books.find(2))? == None,
+      "find returns None for a missing key"
+    )?
+    let changed = Book(1, "Frankenstein", None, 300, 1)
+    try(shelf.books.update(changed))?
+    expect(
+      try(shelf.books.find(1))? == Some(changed),
+      "update replaces every column"
+    )?
+    try(shelf.books.delete(1))?
+    expect(try(shelf.books.all())? == [], "delete removes the row")
+  })
+}
+
+/// An optional column stores NULL and reads it back as None, and queries
+/// can find it.
+nulls(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    let author = try(shelf.authors.create(Author(0, "Ursula K. Le Guin")))?
+    let bare = try(shelf.books.create(Book(0, "Lavinia", None, 288, author.id)))?
+    let titled = try(shelf.books.create(
+      Book(0, "The Dispossessed", Some("An Ambiguous Utopia"), 387, author.id)
+    ))?
+    expect(bare.subtitle == None, "a NULL column reads back as None")?
+    let without = try(shelf.books.select(
+      norman.equals(norman.query(), "subtitle", norman.Null())
+    ))?
+    expect(without == [bare], "equals Null finds the NULL row")?
+    let with_subtitle = try(shelf.books.select(
+      norman.where(
+        norman.query(),
+        "subtitle",
+        norman.Operator.NotEqual,
+        norman.Null()
+      )
+    ))?
+    expect(with_subtitle == [titled], "not equal Null finds the rest")
+  })
+}
+
+/// `create` lets the database choose the key and returns it, distinct for
+/// every row.
+generated_keys(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    let first = try(shelf.authors.create(Author(0, "Octavia E. Butler")))?
+    let second = try(shelf.authors.create(Author(0, "N. K. Jemisin")))?
+    expect(first.id > 0 && second.id > 0, "generated keys are positive")?
+    expect(first.id != second.id, "generated keys differ")?
+    expect(
+      try(shelf.authors.find(second.id))? == Some(second),
+      "a created row is found by its generated key"
+    )
+  })
+}
+
+/// Work that fails leaves nothing behind; work that succeeds is kept.
+transactions(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    let failed = shelf.transaction(fn(inside) {
+      let author = try(inside.authors.create(Author(0, "Kept back")))?
+      let _ = try(inside.books.create(Book(0, "Draft", None, 10, author.id)))?
+      Error("undo")
+    })
+    expect(failed == Error("undo"), "a failed transaction reports its error")?
+    expect(
+      try(shelf.authors.count(norman.query()))? == 0,
+      "a failed transaction rolls back every write"
+    )?
+    let kept = shelf.transaction(fn(inside) {
+      let _ = try(inside.authors.create(Author(0, "Kept")))?
+      Ok(Nil)
+    })
+    expect(kept == Ok(Nil), "a successful transaction succeeds")?
+    expect(
+      try(shelf.authors.count(norman.query()))? == 1,
+      "a successful transaction commits"
+    )
+  })
+}
+
+/// Filters, ordering, limits, offsets and counts.
+queries(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    let author = try(shelf.authors.create(Author(0, "Italo Calvino")))?
+    let books = try(list.try_map(
+      [
+        #("Invisible Cities", 165),
+        #("The Baron in the Trees", 217),
+        #("If on a winter's night a traveler", 260),
+        #("Cosmicomics", 153)
+      ],
+      fn(entry) {
+        shelf.books.create(Book(0, entry.0, None, entry.1, author.id))
+      }
+    ))?
+    let titles = fn(found: List(Book)) {
+      list.map(found, fn(book: Book) { book.title })
+    }
+    let long = try(shelf.books.select(
+      norman.query()
+      |> norman.where("pages", norman.Operator.Greater, norman.Integer(200))
+      |> norman.order_by("pages", True)
+    ))?
+    expect(
+      titles(long) == [
+        "If on a winter's night a traveler",
+        "The Baron in the Trees"
+      ],
+      "where and descending order"
+    )?
+    let page = try(shelf.books.select(
+      norman.query()
+      |> norman.order_by("title", False)
+      |> norman.limit(2)
+      |> norman.offset(1)
+    ))?
+    expect(
+      titles(page) == ["If on a winter's night a traveler", "Invisible Cities"],
+      "limit and offset"
+    )?
+    let like = try(shelf.books.select(
+      norman.where(
+        norman.query(),
+        "title",
+        norman.Operator.Like,
+        norman.Text("%Cit%")
+      )
+    ))?
+    expect(titles(like) == ["Invisible Cities"], "like")?
+    let chosen = try(shelf.books.select(
+      norman.one_of(
+        norman.query(),
+        "pages",
+        [norman.Integer(153), norman.Integer(165), norman.Integer(999)]
+      )
+      |> norman.order_by("pages", False)
+    ))?
+    expect(titles(chosen) == ["Cosmicomics", "Invisible Cities"], "one of")?
+    expect(
+      try(shelf.books.select(norman.one_of(norman.query(), "pages", [])))? == [],
+      "one of nothing matches nothing"
+    )?
+    expect(
+      try(shelf.books.count(
+        norman.where(
+          norman.query(),
+          "pages",
+          norman.Operator.LessOrEqual,
+          norman.Integer(165)
+        )
+      ))? == 2,
+      "count with a filter"
+    )?
+    let shortest = try(
+      shelf.books.first(norman.order_by(norman.query(), "pages", False))
+    )?
+    expect(
+      shortest == list.find(books, fn(book: Book) { book.pages == 153 }),
+      "first takes the first in order"
+    )?
+    expect(
+      try(
+        shelf.books.first(
+          norman.equals(norman.query(), "pages", norman.Integer(1))
+        )
+      )? == None,
+      "first finds nothing"
+    )
+  })
+}
+
+/// `belongs_to` and `has_many` pair rows with their relations.
+relations(harness: Harness(e)) -> Result(Nil, String) {
+  harness.fresh(fn(shelf) {
+    let try = fn(outcome) { result.map_error(outcome, harness.describe) }
+    let shelley = try(shelf.authors.create(Author(0, "Mary Shelley")))?
+    let austen = try(shelf.authors.create(Author(0, "Jane Austen")))?
+    let alone = try(shelf.authors.create(Author(0, "Emily Brontë")))?
+    let frankenstein = try(shelf.books.create(
+      Book(0, "Frankenstein", None, 280, shelley.id)
+    ))?
+    let emma = try(shelf.books.create(Book(0, "Emma", None, 474, austen.id)))?
+    let persuasion = try(shelf.books.create(
+      Book(0, "Persuasion", None, 249, austen.id)
+    ))?
+    let books = try(shelf.books.all())?
+    let paired = try(norman.belongs_to(
+      books,
+      fn(book: Book) { book.author_id },
+      shelf.authors
+    ))?
+    expect(
+      paired == [
+        #(frankenstein, Some(shelley)),
+        #(emma, Some(austen)),
+        #(persuasion, Some(austen))
+      ],
+      "belongs_to pairs each book with its author"
+    )?
+    let shelves = try(norman.has_many(
+      [shelley, austen, alone],
+      shelf.authors,
+      shelf.books,
+      "author_id",
+      fn(book: Book) { book.author_id }
+    ))?
+    expect(
+      shelves == [
+        #(shelley, [frankenstein]),
+        #(austen, [emma, persuasion]),
+        #(alone, [])
+      ],
+      "has_many gives each author their books, or none"
+    )?
+    expect(
+      try(
+        norman.belongs_to([], fn(book: Book) { book.author_id }, shelf.authors)
+      )? == [],
+      "belongs_to of nothing is nothing"
+    )
+  })
+}
+
+/// Succeed when the check holds, or fail with what was expected.
+expect(holds: Bool, expected: String) -> Result(Nil, String) {
+  match holds {
+    True -> Ok(Nil)
+    False -> Error("expected " + expected)
+  }
+}

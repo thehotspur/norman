@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Portable categories for database failures. The original adapter error
+//// stays available to callers that need engine-specific details.
+module error
+
+import pooka/string
+
+enum Kind {
+  Connection,
+  Query,
+  Decode,
+  Encode,
+  Constraint,
+  Transaction,
+  InvalidQuery,
+  Unsupported
+}
+
+/// A classified database failure. `source` keeps the native error for
+/// logging; show `message` to people.
+class Failure(kind: Kind, message: String, source: native)
+
+/// Classify the messages that Norman's remote adapters expose. Their
+/// drivers normalize server errors before they reach this function.
+from_remote(message: String) -> Failure(String) {
+  let kind = match message {
+    "constraint violation" -> Kind.Constraint
+    "database unavailable" | "Pool is unavailable" | "Pool checkout timed out" | "Pool queue is full" -> Kind.Connection
+    "row decoding failed" | "Unexpected column count" -> Kind.Decode
+    "invalid SQL" -> Kind.InvalidQuery
+    "Could not start the PostgreSQL transaction" | "The PostgreSQL transaction failed" |
+    "Nested PostgreSQL transactions are unavailable" | "The MySQL transaction was aborted" |
+    "The MySQL transaction failed" |
+    "A savepoint requires an active PostgreSQL transaction" |
+    "A savepoint requires an active MySQL transaction" |
+    "Could not roll back the PostgreSQL savepoint" |
+    "Could not release the PostgreSQL savepoint" -> Kind.Transaction
+    _ if string.starts_with(message, "Could not connect") || string.starts_with(
+      message,
+      "Could not start the MySQL pool"
+    ) || string.starts_with(message, "Could not start the PostgreSQL pool") -> Kind.Connection
+    _ if string.starts_with(message, "This adapter does not support") || string.starts_with(
+      message,
+      "This MySQL driver does not report"
+    ) -> Kind.Unsupported
+    _ -> Kind.Query
+  }
+  Failure(kind, message, message)
+}

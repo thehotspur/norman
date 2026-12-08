@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module conformance_test
+
+import norman/conformance.{Author, Book, Harness, Shelf}
+import norman/sqlite
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+_schema() -> String {
+  "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n" +
+  "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, subtitle TEXT, pages INTEGER NOT NULL, author_id INTEGER NOT NULL REFERENCES authors (id));\n"
+}
+
+_shelf(
+  db: sqliter.Session,
+  transaction: fn(fn(Shelf(error.Error)) -> Result(Nil, String)) -> Result(
+    Nil,
+    String
+  )
+) -> Shelf(error.Error) {
+  let authors = sqlite.model(
+    db,
+    "authors",
+    sqlite.Key(
+      "id",
+      fn(author: Author) { author.id },
+      fn(id) { value.Integer(id) }
+    ).generated(),
+    [sqlite.text("name", fn(author: Author) { author.name })],
+    [sqlite.Sort("id", False)],
+    fn(found) {
+      let id = row.integer(found, 0)?
+      let name = row.text(found, 1)?
+      Ok(Author(id, name))
+    }
+  )
+  let books = sqlite.model(
+    db,
+    "books",
+    sqlite.Key("id", fn(book: Book) { book.id }, fn(id) { value.Integer(id) }).generated(),
+    [
+      sqlite.text("title", fn(book: Book) { book.title }),
+      sqlite.Column("subtitle", fn(book: Book) {
+        match book.subtitle {
+          Some(text) -> value.Text(text)
+          None -> value.Null()
+        }
+      }),
+      sqlite.Column("pages", fn(book: Book) { value.Integer(book.pages) }),
+      sqlite.Column("author_id", fn(book: Book) {
+        value.Integer(book.author_id)
+      })
+    ],
+    [sqlite.Sort("id", False)],
+    fn(found) {
+      let id = row.integer(found, 0)?
+      let title = row.text(found, 1)?
+      let subtitle = row.nullable(found, 2, row.text)?
+      let pages = row.integer(found, 3)?
+      let author_id = row.integer(found, 4)?
+      Ok(Book(id, title, subtitle, pages, author_id))
+    }
+  )
+  Shelf(authors, books, transaction)
+}
+
+harness() -> Harness(error.Error) {
+  Harness(
+    fn(check) {
+      let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+      let assert Ok(_) = sqliter.execute_script(db, _schema())
+      // Work inside a transaction sees models bound to its lease.
+      let transaction = fn(work) {
+        match sqliter.transaction(
+          db,
+          sqliter.TransactionMode.Immediate,
+          fn(tx) {
+            work(
+              _shelf(tx, fn(_) { Error("nested transactions are not used") })
+            )
+          }
+        ) {
+          Ok(Nil) -> Ok(Nil)
+          Error(problem) -> match problem.callback {
+            Some(reason) -> Error(reason)
+            None -> Error("the transaction failed")
+          }
+        }
+      }
+      let outcome = check(_shelf(db, transaction))
+      let assert Ok(Nil) = sqliter.close(db)
+      outcome
+    },
+    fn(problem: error.Error) { problem.operation + ": " + problem.message }
+  )
+}
+
+test "the SQLite adapter keeps typed CRUD" {
+  assert conformance.crud(harness()) == Ok(Nil)
+}
+
+test "the SQLite adapter stores and finds NULL" {
+  assert conformance.nulls(harness()) == Ok(Nil)
+}
+
+test "the SQLite adapter returns generated keys" {
+  assert conformance.generated_keys(harness()) == Ok(Nil)
+}
+
+test "the SQLite adapter commits and rolls back transactions" {
+  assert conformance.transactions(harness()) == Ok(Nil)
+}
+
+test "the SQLite adapter filters, orders, pages and counts" {
+  assert conformance.queries(harness()) == Ok(Nil)
+}
+
+test "the SQLite adapter loads relations in one query each" {
+  assert conformance.relations(harness()) == Ok(Nil)
+}

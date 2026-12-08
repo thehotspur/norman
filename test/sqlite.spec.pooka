@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module sqlite_test
+
+import norman
+import norman/sqlite
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+class Book(id: Int, title: String)
+
+decode(record: row.Row) -> Result(Book, error.Error) {
+  let id = row.integer(record, 0)?
+  let title = row.text(record, 1)?
+  Ok(Book(id, title))
+}
+
+exercise(books: norman.Model(Book, Int, error.Error)) -> Result(
+  Nil,
+  error.Error
+) {
+  assert books.find(1) == Ok(None)
+  books.insert(Book(1, "The Secret Garden"))?
+  assert books.all() == Ok([Book(1, "The Secret Garden")])
+  books.update(Book(1, "The Hobbit"))?
+  assert books.find(1) == Ok(Some(Book(1, "The Hobbit")))
+  books.delete(1)?
+  assert books.all() == Ok([])
+  Ok(Nil)
+}
+
+test "a typed SQLite model supports CRUD" {
+  let result = sqliter.with_connection(
+    sqliter.Memory(),
+    sqliter.defaults(),
+    fn(db) {
+      let _ = sqliter.execute(
+        db,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        value.none()
+      )?
+      let books = sqlite.model(
+        db,
+        "books",
+        sqlite.Key(
+          "id",
+          fn(book: Book) { book.id },
+          fn(id) { value.Integer(id) }
+        ),
+        [sqlite.text("title", fn(book: Book) { book.title })],
+        [sqlite.Sort("id", False)],
+        decode
+      )
+      exercise(books)
+    }
+  )
+  assert result == Ok(Nil)
+}
+
+test "an insert returning decodes its generated key and participates in rollback" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+    value.none()
+  )
+  let insert = fn(session: sqliter.Session) {
+    sqlite.insert_returning(
+      session,
+      "INSERT INTO books (title) VALUES (?) RETURNING id, title",
+      value.Positional([value.Text("The Secret Garden")]),
+      decode
+    )
+  }
+  let assert Error(_) = sqlite.transaction(db, fn(tx) {
+    let assert Ok(Book(1, "The Secret Garden")) = insert(tx)
+    Error("roll back")
+  })
+  let result = sqliter.query_as(
+    db,
+    "SELECT id, title FROM books",
+    value.none(),
+    decode
+  )
+  let assert Ok(Nil) = sqliter.close(db)
+  assert result == Ok([])
+}

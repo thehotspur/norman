@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module schema_test
+
+import pooka/list
+import norman
+import norman/sqlite
+import norman/error as database_error
+import sqliter
+import sqliter/value
+import sqliter/error
+
+class Book(id: Int, title: String, pages: Int)
+
+_title() -> norman.TextColumn(Book) {
+  norman.text_column("title", fn(book: Book) { book.title })
+}
+
+_pages() -> norman.Column(Book, Int) {
+  norman.integer_column("pages", fn(book: Book) { book.pages })
+}
+
+_schema() -> norman.Schema(Book, Int) {
+  let id = norman.integer_key("id", fn(book: Book) { book.id }).generated()
+  let title = _title()
+  let pages = _pages()
+  norman.schema("books", id, [pages.field(), title.field()], fn(row) {
+    let title = title.read(row)?
+    let pages = pages.read(row)?
+    let id = id.column.read(row)?
+    Ok(Book(id, title, pages))
+  }).ordered([title.asc()])
+}
+
+test "a schema is reusable and decodes by typed column rather than declaration order" {
+  let schema = _schema()
+  assert schema.column_names() == ["id", "pages", "title"]
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL)",
+    value.none()
+  )
+  let books = sqlite.table(db, schema)
+  let assert Ok(first) = books.insert(Book(0, "Zebra 100%", 120))
+  let assert Ok(second) = books.insert(Book(0, "Aster", 90))
+  let assert Ok(third) = books.insert(Book(0, "Bee 100x", 220))
+  assert first.id == 1
+  assert books.find_by(_title(), "Aster") == Ok(Some(second))
+  assert books.find(999) == Ok(None)
+  assert books.all() == Ok([second, third, first])
+  let base = books.query().where(_pages().gte(100))
+  assert base.order_by(_pages().desc()).limit(1).all() == Ok([third])
+  assert base.offset(1).count() == Ok(1)
+  assert base.limit(0).first() == Ok(None)
+  assert base.count() == Ok(2)
+  assert books.query().where(_title().contains("100%")).all() == Ok([first])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "changesets are immutable and keep field errors in validation order" {
+  let original = Book(1, "Emma", 300)
+  let draft = Book(1, " ", -2)
+  let base = norman.changes(original, draft)
+  let checked = base
+    .require(_title(), "Enter a title")
+    .validate_range(_pages(), 1, 5000, "Enter a positive page count")
+  assert checked.original == Some(original)
+  assert checked.proposed == draft
+  assert base.result() == Ok(draft)
+  assert checked.result() == Error([
+    norman.FieldError("title", "Enter a title"),
+    norman.FieldError("pages", "Enter a positive page count")
+  ])
+  assert norman.changeset(Book(0, "A", 40))
+    .validate_length(_title(), 2, 60, "Title is too short")
+    .result() == Error([norman.FieldError("title", "Title is too short")])
+}
+
+test "typed validation checks inclusion and exclusion" {
+  let proposed = Book(0, "Emma", 100)
+  let valid = norman.changeset(proposed).validate_inclusion(
+    _title(),
+    ["Emma", "Persuasion"],
+    "Unknown title"
+  )
+  assert valid.result() == Ok(proposed)
+  assert valid.validate_exclusion(_pages(), [100], "Page count is reserved").result() ==
+  Error([norman.FieldError("pages", "Page count is reserved")])
+}
+
+test "repositories skip invalid writes and preserve storage failures" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE, pages INTEGER NOT NULL)",
+    value.none()
+  )
+  let books = sqlite.table(db, _schema())
+  let bad = norman.changeset(Book(0, "", 10)).require(
+    _title(),
+    "Enter a title"
+  )
+  let assert Error(norman.InvalidChanges(errors)) = books.insert_changes(bad)
+  assert errors == [norman.FieldError("title", "Enter a title")]
+  assert books.all() == Ok([])
+
+  let draft = norman.changeset(Book(0, "Emma", 10)).require(
+    _title(),
+    "Enter a title"
+  )
+  let assert Ok(saved) = books.insert_changes(draft)
+  assert saved == Book(1, "Emma", 10)
+  let assert Error(norman.WriteFailed(problem)) = books.insert_changes(draft)
+  let failure = sqlite.database_failure(problem)
+  assert failure.kind == database_error.Kind.Constraint
+  assert failure.source.extended_code == Some(2067)
+  let translated = norman.map_constraint(
+    books.insert_changes(draft),
+    fn(problem) {
+      match problem.extended_code {
+        Some(2067) -> Some(
+          [norman.FieldError("title", "has already been taken")]
+        )
+        _ -> None
+      }
+    }
+  )
+  let assert Error(norman.InvalidChanges(conflict)) = translated
+  assert conflict == [norman.FieldError("title", "has already been taken")]
+  let invalid_edit = norman.changes(saved, Book(saved.id, " ", 30))
+    .require(_title(), "Enter a title")
+  let assert Error(norman.InvalidChanges(_)) = books.update_changes(
+    invalid_edit
+  )
+  assert books.find(saved.id) == Ok(Some(saved))
+
+  let revised = Book(saved.id, "Persuasion", 30)
+  assert books.update_changes(norman.changes(saved, revised)) == Ok(Nil)
+  assert books.find(saved.id) == Ok(Some(revised))
+  assert books.update_matched(revised) == Ok(True)
+  assert books.update_matched(Book(999, "Missing", 30)) == Ok(False)
+  let changed = Book(saved.id, "Northanger Abbey", 50)
+  assert books.update_matched(changed) == Ok(True)
+  assert books.find(saved.id) == Ok(Some(changed))
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+class Recommendation(id: Int, book_id: Int, recommended_id: Int)
+
+_from() -> norman.Column(Recommendation, Int) {
+  norman.integer_column("book_id", fn(link: Recommendation) { link.book_id })
+}
+
+_to() -> norman.Column(Recommendation, Int) {
+  norman.integer_column("recommended_id", fn(link: Recommendation) {
+    link.recommended_id
+  })
+}
+
+_links() -> norman.Schema(Recommendation, Int) {
+  let id = norman.integer_key("id", fn(link: Recommendation) { link.id })
+  norman.schema(
+    "recommendations",
+    id,
+    [_from().field(), _to().field()],
+    fn(row) {
+      let id = id.column.read(row)?
+      let book = _from().read(row)?
+      let recommended = _to().read(row)?
+      Ok(Recommendation(id, book, recommended))
+    }
+  )
+}
+
+test "preloading composes to-one and join associations without dropping books" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);" +
+    "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, recommended_id INTEGER NOT NULL);" +
+    "INSERT INTO recommendations VALUES (1, 1, 3), (2, 1, 2), (3, 1, 3), (4, 3, 99);"
+  )
+  let books = sqlite.table(db, _schema())
+  let links = sqlite.table(db, _links())
+  let assert Ok(emma) = books.insert(Book(0, "Emma", 200))
+  let assert Ok(aster) = books.insert(Book(0, "Aster", 100))
+  let assert Ok(persuasion) = books.insert(Book(0, "Persuasion", 300))
+
+  let first_link = norman.has_one_column(books, links, _from())
+  let recommendations = norman.many_to_many(
+    books,
+    links,
+    _from(),
+    _to(),
+    books
+  )
+  let query = books.query().preload(first_link).preload(recommendations)
+  assert query.all() == Ok([
+    #(aster, #(None, [])),
+    #(emma, #(Some(Recommendation(1, 1, 3)), [aster, persuasion])),
+    #(persuasion, #(Some(Recommendation(4, 3, 99)), []))
+  ])
+
+  let targets = norman.belongs_to_column(_to(), books)
+  assert links.query().where(_from().eq(3)).preload(targets).all() ==
+  Ok([#(Recommendation(4, 3, 99), None)])
+  assert books.query().limit(0).preload(recommendations).all() == Ok([])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+class Reading(id: Int, book_id: Option(Int))
+
+_reading_book() -> norman.Column(Reading, Option(Int)) {
+  norman.optional_integer("book_id", fn(reading: Reading) { reading.book_id })
+}
+
+test "nullable relations preserve missing keys and batch populated keys" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let books = sqlite.table(db, _schema())
+  let related = norman.belongs_to_optional(_reading_book(), books)
+
+  // There is no books table yet. An all-NULL batch must never query it.
+  assert related.load([Reading(1, None)]) == Ok([#(Reading(1, None), None)])
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);"
+  )
+  let assert Ok(book) = books.insert(Book(0, "Emma", 200))
+  assert related.load([
+    Reading(1, None),
+    Reading(2, Some(book.id)),
+    Reading(3, Some(99)),
+    Reading(4, Some(book.id))
+  ]) == Ok([
+    #(Reading(1, None), None),
+    #(Reading(2, Some(book.id)), Some(book)),
+    #(Reading(3, Some(99)), None),
+    #(Reading(4, Some(book.id)), Some(book))
+  ])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "schemas expose nullable foreign keys even after changing default order" {
+  let key = norman.integer_key("id", fn(reading: Reading) { reading.id })
+  let book = _reading_book()
+  let relationship = norman.optional_belongs_to_metadata(
+    "book",
+    book,
+    _schema()
+  )
+  let schema = norman.schema("readings", key, [book.field()], fn(row) {
+    let id = key.column.read(row)?
+    let book_id = book.read(row)?
+    Ok(Reading(id, book_id))
+  }).with_relationship(relationship).ordered([key.column.desc()])
+  let assert [found] = schema.relationships
+  assert found.name == "book"
+  assert found.cardinality == norman.Cardinality.BelongsTo
+  assert found.source.name == "book_id"
+  assert found.target_table == "books"
+  assert found.target_column == "id"
+  assert found.nullable
+  assert found.join == None
+}
+
+test "join metadata identifies both columns on the link table" {
+  let books = _schema()
+  let relationship = norman.many_to_many_metadata(
+    "recommendations",
+    books.primary,
+    _links(),
+    _from(),
+    _to(),
+    books
+  )
+  assert relationship.cardinality == norman.Cardinality.ManyToMany
+  assert relationship.source.name == "id"
+  assert relationship.target_table == "books"
+  assert relationship.target_column == "id"
+  assert relationship.join == Some(
+    norman.JoinTable("recommendations", "book_id", "recommended_id")
+  )
+}
+
+test "a projection selects only its fields and keeps sorting and pagination" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL);" +
+    "INSERT INTO books VALUES (1, 'Emma'), (2, 'Persuasion'), (3, 'Northanger Abbey');"
+  )
+  // The full mapping also declares pages. That unselected column does not exist.
+  let books = sqlite.table(db, _schema())
+  let assert Error(_) = books.all()
+  let selected = books.query().where(_title().gte("Emma"))
+  assert selected.project(_title()).all() == Ok(
+    ["Emma", "Northanger Abbey", "Persuasion"]
+  )
+
+  let id = _schema().primary.column
+  let page = selected.order_by(id.desc()).offset(1).limit(1)
+  assert page.project_pair(id, _title()).all() == Ok([#(2, "Persuasion")])
+  assert page.project_pair(id, id).all() == Ok([#(2, 2)])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "distinct projections deduplicate before pagination and reject invisible sort columns" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);" +
+    "INSERT INTO books VALUES (1, 'Emma', 100), (2, 'Emma', 100), (3, 'Emma', 200), (4, 'Persuasion', 200);"
+  )
+  let books = sqlite.table(db, _schema())
+  let base = books.query().project(_title())
+  assert base.distinct().all() == Ok(["Emma", "Persuasion"])
+  assert books.query().offset(1).limit(1).project(_title()).distinct().all() ==
+  Ok(["Persuasion"])
+  assert base.all() == Ok(["Emma", "Emma", "Emma", "Persuasion"])
+  assert books.query().order_by(_title().desc()).offset(1).limit(1)
+    .project(_title()).distinct().all() == Ok(["Emma"])
+  assert books.query().project_pair(_title(), _pages()).distinct().all() ==
+  Ok([#("Emma", 100), #("Emma", 200), #("Persuasion", 200)])
+  let assert Error(problem) =
+  books.query().order_by(_pages().asc()).project(_title()).distinct().all()
+  assert problem.message == "DISTINCT can only order by projected columns"
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "group counts and integer bounds respect the filtered page" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);" +
+    "INSERT INTO books VALUES (1, 'Emma', 100), (2, 'Emma', 200), (3, 'Persuasion', 300), (4, 'Northanger Abbey', 90);"
+  )
+  let books = sqlite.table(db, _schema())
+  let filtered = books.query().where(_pages().gte(100))
+  assert filtered.count_by(_title()) == Ok([#("Emma", 2), #("Persuasion", 1)])
+  assert filtered.count_by_pair(_title(), _pages()) ==
+  Ok([#(#("Emma", 100), 1), #(#("Emma", 200), 1), #(#("Persuasion", 300), 1)])
+  assert filtered.count_by_pair(_title(), _title()) ==
+  Ok([#(#("Emma", "Emma"), 2), #(#("Persuasion", "Persuasion"), 1)])
+  assert filtered.average(_pages()) == Ok(Some(200.0))
+  assert filtered.limit(0).average(_pages()) == Ok(None)
+  assert filtered.minimum(_pages()) == Ok(Some(100))
+  let page = filtered.order_by(_pages().desc()).offset(1).limit(1)
+  assert page.maximum(_pages()) == Ok(Some(200))
+  assert page.count_by(_title()) == Ok([#("Emma", 1)])
+  assert filtered.offset(999).minimum(_pages()) == Ok(None)
+  assert filtered.limit(0).count_by(_title()) == Ok([])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "typed subqueries compose without executing the inner repository" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);" +
+    "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, recommended_id INTEGER NOT NULL);" +
+    "INSERT INTO books VALUES (1, 'Emma', 100), (2, 'Persuasion', 200), (3, 'Northanger Abbey', 300);" +
+    "INSERT INTO recommendations VALUES (1, 1, 2), (2, 1, 3), (3, 2, 1);"
+  )
+  let books = sqlite.table(db, _schema())
+  let links = sqlite.table(db, _links())
+  let id = _schema().primary.column
+  let popular = books.query().where(_pages().gte(150)).subquery(id)
+  let featured = links.query().where(_from().eq(1))
+    .where_in_subquery(_to(), popular).order_by(_to().desc()).offset(1).limit(1)
+    .subquery(_to())
+  let titles = books.query().where(_title().gte("Emma"))
+    .where_in_subquery(id, featured).where(_pages().gte(180))
+    .project(_title()).all()
+  assert titles == Ok(["Persuasion"])
+  let high = books.query().where(_pages().gte(150)).order_by(_pages().desc()).subquery(
+    _pages()
+  )
+  assert books.query().where_scalar(_pages(), norman.Operator.Less, high)
+    .order_by(id.asc()).project(id).all() == Ok([1, 2])
+  let empty = links.query().limit(0).subquery(_to())
+  assert books.query().where_scalar(id, norman.Operator.Equal, empty).all() == Ok(
+    []
+  )
+  assert books.query().where_in_subquery(
+    id,
+    links.query().limit(0).subquery(_to())
+  ).all() == Ok([])
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "typed joins keep unmatched rows and scoped writes only affect matching records" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);" +
+    "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, recommended_id INTEGER NOT NULL);" +
+    "INSERT INTO books VALUES (1, 'Emma', 100), (2, 'Persuasion', 200), (3, 'Northanger Abbey', 300);" +
+    "INSERT INTO recommendations VALUES (1, 1, 2), (2, 1, 3), (3, 2, 1);"
+  )
+  let books = sqlite.table(db, _schema())
+  let links = sqlite.table(db, _links())
+  let id = _schema().primary.column
+  let link_page = links.query().where(_to().gte(2)).order_by(_to().desc()).offset(
+    1
+  ).limit(1)
+  let right = link_page.join_on(_from(), _to())
+  let left = books.query().where(id.gte(1))
+  assert left.inner_join(id, _title(), right) == Ok([#("Emma", 2)])
+  assert left.left_join(id, _title(), right) ==
+  Ok([#("Emma", Some(2)), #("Persuasion", None), #("Northanger Abbey", None)])
+
+  let assert Error(_) = books.query().delete_all()
+  let assert Error(_) = books.query().where(id.gte(1)).limit(1).delete_all()
+  let assert Error(_) = books.patch(1, [id.set(9)])
+  let assert Error(_) = books.patch(
+    1,
+    [_title().set("one"), _title().set("two")]
+  )
+  assert books.patch(1, [_title().set("Emma's copy")]) == Ok(Nil)
+  assert books.find(1) == Ok(Some(Book(1, "Emma's copy", 100)))
+  assert books.query().where(_pages().gte(200)).update_all([_pages().set(250)]) == Ok(
+    Nil
+  )
+  assert books.query().where(id.eq(2)).delete_all() == Ok(Nil)
+  assert books.query().order_by(id.asc()).all() == Ok(
+    [Book(1, "Emma's copy", 100), Book(3, "Northanger Abbey", 250)]
+  )
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "date validation checks the calendar and requires an ISO date" {
+  let valid = Book(0, "2024-02-29", 100)
+  assert norman.changeset(valid).validate_date(_title(), "Enter a date").result() == Ok(
+    valid
+  )
+  let invalid = [
+    "1900-02-29",
+    "2024-04-31",
+    "2024-13-01",
+    "2024-02-00",
+    "2024-+2-29",
+    "2024-2-29"
+  ]
+  assert list.all(invalid, fn(date) {
+    norman.changeset(Book(0, date, 100)).validate_date(
+      _title(),
+      "Enter a date"
+    ).result() ==
+    Error([norman.FieldError("title", "Enter a date")])
+  })
+}
+
+test "SQLite savepoints roll back only the inner write" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);"
+  )
+  let unsupported = sqlite.transaction_isolated(
+    db,
+    norman.Isolation.ReadCommitted,
+    fn(_) { Ok(Nil) }
+  )
+  let assert Error(problem) = unsupported
+  let assert Some(reason) = problem.database
+  assert reason.kind == error.Kind.Unsupported
+  let committed = sqlite.transaction_isolated(
+    db,
+    norman.Isolation.Serializable,
+    fn(tx) {
+      let books = sqlite.table(tx, _schema())
+      let _ = books.insert(Book(0, "Outside", 10))?
+      let failed = sqlite.savepoint(tx, fn(inner) {
+        let scoped = sqlite.table(inner, _schema())
+        let _ = scoped.insert(Book(0, "Inside", 20))?
+        Error(
+          error.local(error.Kind.InvalidInput, "test", "discard the savepoint")
+        )
+      })
+      let assert Error(problem) = failed
+      let assert Some(cause) = problem.callback
+      assert cause.message == "discard the savepoint"
+      books.insert(Book(0, "After", 40))
+    }
+  )
+  let assert Ok(_) = committed
+  let books = sqlite.table(db, _schema())
+  assert books.find_by(_title(), "Inside") == Ok(None)
+  assert books.query().count() == Ok(2)
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "SQLite bulk inserts generate keys and roll back all rows on a conflict" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE ON CONFLICT FAIL, pages INTEGER NOT NULL);"
+  )
+  let books = sqlite.table(db, _schema())
+  assert books.insert_many([]) == Ok(Nil)
+  assert books.insert_many([Book(99, "Emma", 10), Book(99, "O'Brien", 20)]) == Ok(
+    Nil
+  )
+  assert books.find(1) == Ok(Some(Book(1, "Emma", 10)))
+  assert books.find(2) == Ok(Some(Book(2, "O'Brien", 20)))
+  let assert Error(_) = books.insert_many(
+    [Book(0, "New", 30), Book(0, "Emma", 40)]
+  )
+  assert books.find_by(_title(), "New") == Ok(None)
+  let too_many = list.map(list.range(0, 500), fn(index) {
+    Book(0, "Too many", index)
+  })
+  let assert Error(limit) = books.insert_many(too_many)
+  assert limit.kind == error.Kind.InvalidInput
+  assert books.query().count() == Ok(2)
+  assert sqliter.close(db) == Ok(Nil)
+}

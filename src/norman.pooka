@@ -1,0 +1,2425 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// A card catalogue for your tables: every row typed, every drawer labelled.
+////
+//// A model reads and writes one table through an adapter, such as
+//// `norman/sqlite`. Every model has `all`, `find`, `insert`, `update` and
+//// `delete`, plus `create` for rows whose key the database chooses. A
+//// `Query` asks for some rows, in some order, a page at a time, through
+//// `select`, `first` and `count`. Relations are loaded explicitly with
+//// `belongs_to` and `has_many`, one query per relation however many rows
+//// there are.
+////
+//// ```pooka
+//// module main
+////
+//// import norman
+//// import norman/sqlite
+//// import sqliter
+//// import sqliter/error
+//// import sqliter/row
+//// import sqliter/value
+////
+//// class Book(id: Int, title: String, pages: Int)
+////
+//// books(db: sqliter.Session) -> sqlite.Table(Book, Int) {
+////   sqlite.model(
+////     db,
+////     "books",
+////     sqlite.Key("id", fn(book: Book) { book.id }, fn(id) { value.Integer(id) }).generated(),
+////     [
+////       sqlite.text("title", fn(book: Book) { book.title }),
+////       sqlite.Column("pages", fn(book: Book) { value.Integer(book.pages) })
+////     ],
+////     [sqlite.Sort("title", False)],
+////     decode
+////   )
+//// }
+////
+//// decode(found: row.Row) -> Result(Book, error.Error) {
+////   let id = row.integer(found, 0)?
+////   let title = row.text(found, 1)?
+////   let pages = row.integer(found, 2)?
+////   Ok(Book(id, title, pages))
+//// }
+////
+//// main() {
+////   let long = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+////     let _ = sqliter.execute(
+////       db,
+////       "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL)",
+////       value.none()
+////     )?
+////     let shelf = books(db)
+////     let _ = shelf.create(Book(0, "Middlemarch", 880))?
+////     let _ = shelf.create(Book(0, "Persuasion", 249))?
+////     shelf.select(
+////       norman.query()
+////       |> norman.where("pages", norman.Operator.Greater, norman.Integer(300))
+////       |> norman.limit(10)
+////     )
+////   })
+////   assert long == Ok([Book(1, "Middlemarch", 880)])
+//// }
+//// ```
+
+module norman
+
+import pooka/int
+import pooka/list
+import pooka/string
+import pooka/time
+
+/// A value in a query, independent of any database client. Adapters bind it
+/// as their own parameter type.
+class Value {}
+
+/// A whole number.
+class Integer(value: Int) is Value
+
+/// A number with a fraction.
+class Real(value: Float) is Value
+
+/// Text, including dates written as text.
+class Text(value: String) is Value
+
+/// True or false. Adapters without a boolean type store 1 or 0.
+class Boolean(value: Bool) is Value
+
+/// No value: SQL's NULL.
+class Null is Value {}
+
+/// How `where` compares a column with a value. `Like` matches SQL
+/// patterns, where `%` stands for any text and `_` for one character.
+enum Operator {
+  Equal,
+  NotEqual,
+  Less,
+  LessOrEqual,
+  Greater,
+  GreaterOrEqual,
+  Like
+}
+
+/// One filter of a query. Every condition of a query must hold.
+class Condition {}
+
+/// `column operator value`. Comparing with `Null` means IS NULL for `Equal`
+/// and IS NOT NULL for `NotEqual`.
+class Compare(column: String, operator: Operator, value: Value) is Condition
+
+/// The column holds one of the values. An empty list matches nothing.
+class OneOf(column: String, values: List(Value)) is Condition
+
+/// A portable single-column SELECT plan. Adapters quote every identifier.
+class SubqueryPlan(
+  table: String,
+  column: String,
+  query: Query,
+  default_order: List(Order)
+)
+
+/// The codec carries the selected value type into a consuming predicate.
+class Subquery(plan: SubqueryPlan, decode: fn(Value) -> Result(item, String))
+
+/// A condition that a column is in the values another query selects.
+class InSubquery(column: String, plan: SubqueryPlan) is Condition
+
+/// A condition that compares a column with the single value another query
+/// selects.
+class ScalarComparison(column: String, operator: Operator, plan: SubqueryPlan) is Condition
+
+/// `EXISTS` (or `NOT EXISTS`) over another table's filtered rows, joined to
+/// this one on `table.column = plan.table.plan.column`. Adapters alias the
+/// inner table when both are the same table.
+class Exists(table: String, column: String, plan: SubqueryPlan, negated: Bool) is Condition
+
+/// One sort key of a query: a column, ascending unless `descending`.
+class Order(column: String, descending: Bool)
+
+/// Which rows to read, in what order, and how many. With no order the
+/// model's own order applies.
+class Query(
+  conditions: List(Condition),
+  order: List(Order),
+  limit: Option(Int),
+  offset: Int
+)
+
+/// Every row, in the model's order.
+query() -> Query {
+  Query([], [], None, 0)
+}
+
+/// Keep rows where `column operator value` holds.
+where(query: Query, column: String, operator: Operator, value: Value) -> Query {
+  Query(
+    list.append(query.conditions, Compare(column, operator, value)),
+    query.order,
+    query.limit,
+    query.offset
+  )
+}
+
+/// Keep rows whose column equals the value.
+equals(query: Query, column: String, value: Value) -> Query {
+  where(query, column, Operator.Equal, value)
+}
+
+/// Keep rows whose column holds one of the values.
+one_of(query: Query, column: String, values: List(Value)) -> Query {
+  Query(
+    list.append(query.conditions, OneOf(column, values)),
+    query.order,
+    query.limit,
+    query.offset
+  )
+}
+
+/// Sort by a column; call again to break ties with another.
+order_by(query: Query, column: String, descending: Bool) -> Query {
+  Query(
+    query.conditions,
+    list.append(query.order, Order(column, descending)),
+    query.limit,
+    query.offset
+  )
+}
+
+/// Read at most `count` rows.
+limit(query: Query, count: Int) -> Query {
+  Query(query.conditions, query.order, Some(count), query.offset)
+}
+
+/// Skip the first `count` rows, for pages after the first.
+offset(query: Query, count: Int) -> Query {
+  Query(query.conditions, query.order, query.limit, count)
+}
+
+/// Isolation levels shared by remote adapters. SQLite supports Default
+/// and Serializable, with its normal isolated-connection configuration.
+enum Isolation {
+  Default,
+  ReadCommitted,
+  RepeatableRead,
+  Serializable
+}
+
+/// What every model offers, whatever the database: rows of type `a`,
+/// found by keys of type `key`, failing with the adapter's `problem`.
+interface Model(a, key, problem) {
+  all() -> Result(List(a), problem)
+
+  find(id: key) -> Result(Option(a), problem)
+
+  insert(value: a) -> Result(Nil, problem)
+
+  update(value: a) -> Result(Nil, problem)
+
+  delete(id: key) -> Result(Nil, problem)
+
+  /// Insert a row and return it as stored. A model whose key the database
+  /// generates ignores the key in `value` and returns the new one.
+  create(value: a) -> Result(a, problem)
+
+  select(query: Query) -> Result(List(a), problem)
+
+  first(query: Query) -> Result(Option(a), problem)
+
+  count(query: Query) -> Result(Int, problem)
+
+  /// The key of a record.
+  key(value: a) -> key
+
+  /// The column that holds the key.
+  key_column() -> String
+
+  /// A key as a query value.
+  key_value(id: key) -> Value
+}
+
+/// Each child with its parent, loading every parent in one query: books with
+/// their authors. A child whose parent is missing gets `None`.
+///
+/// ```pooka
+/// module main
+///
+/// import norman
+/// import norman/sqlite
+/// import sqliter
+/// import sqliter/error
+/// import sqliter/row
+/// import sqliter/value
+///
+/// class Author(id: Int, name: String)
+///
+/// class Book(id: Int, title: String, author_id: Int)
+///
+/// authors(db: sqliter.Session) -> sqlite.Table(Author, Int) {
+///   sqlite.model(
+///     db,
+///     "authors",
+///     sqlite.Key("id", fn(author: Author) { author.id }, fn(id) { value.Integer(id) }),
+///     [sqlite.text("name", fn(author: Author) { author.name })],
+///     [],
+///     fn(found: row.Row) -> Result(Author, error.Error) {
+///       let id = row.integer(found, 0)?
+///       let name = row.text(found, 1)?
+///       Ok(Author(id, name))
+///     }
+///   )
+/// }
+///
+/// books(db: sqliter.Session) -> sqlite.Table(Book, Int) {
+///   sqlite.model(
+///     db,
+///     "books",
+///     sqlite.Key("id", fn(book: Book) { book.id }, fn(id) { value.Integer(id) }),
+///     [
+///       sqlite.text("title", fn(book: Book) { book.title }),
+///       sqlite.Column("author_id", fn(book: Book) { value.Integer(book.author_id) })
+///     ],
+///     [sqlite.Sort("id", False)],
+///     fn(found: row.Row) -> Result(Book, error.Error) {
+///       let id = row.integer(found, 0)?
+///       let title = row.text(found, 1)?
+///       let author_id = row.integer(found, 2)?
+///       Ok(Book(id, title, author_id))
+///     }
+///   )
+/// }
+///
+/// main() {
+///   let paired = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+///     let _ = sqliter.execute_script(
+///       db,
+///       "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);" +
+///       "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author_id INTEGER NOT NULL);" +
+///       "INSERT INTO authors VALUES (1, 'Jane Austen');" +
+///       "INSERT INTO books VALUES (1, 'Emma', 1), (2, 'Persuasion', 1);"
+///     )
+///     let shelf = books(db).all()?
+///     norman.belongs_to(shelf, fn(book: Book) { book.author_id }, authors(db))
+///   })
+///   let austen = Some(Author(1, "Jane Austen"))
+///   assert paired == Ok([
+///     #(Book(1, "Emma", 1), austen),
+///     #(Book(2, "Persuasion", 1), austen)
+///   ])
+/// }
+/// ```
+belongs_to(
+  children: List(c),
+  foreign: fn(c) -> k,
+  parents: Model(p, k, e)
+) -> Result(List(#(c, Option(p))), e) {
+  let keys = list.unique(list.map(children, foreign))
+  let found = match keys {
+    [] -> Ok([])
+    _ -> parents.select(
+      one_of(query(), parents.key_column(), list.map(keys, parents.key_value))
+    )
+  }?
+  Ok(list.map(children, fn(child) {
+    let wanted = foreign(child)
+    #(child, list.find(found, fn(parent) { parents.key(parent) == wanted }))
+  }))
+}
+
+/// Each parent with its children, loading every child in one query: authors
+/// with their books. `model` is the parents' model, `column` the children's
+/// foreign key column, and `foreign` reads that key from a child. A parent
+/// with no children gets an empty list. With the models in `belongs_to`'s
+/// example, `norman.has_many(authors(db).all()?, authors(db), books(db),
+/// "author_id", fn(book: Book) { book.author_id })` gives each author their
+/// books.
+has_many(
+  parents: List(p),
+  model: Model(p, k, e),
+  children: Model(c, ck, e),
+  column: String,
+  foreign: fn(c) -> k
+) -> Result(List(#(p, List(c))), e) {
+  let keys = list.unique(list.map(parents, model.key))
+  let found = match keys {
+    [] -> Ok([])
+    _ -> children.select(
+      one_of(query(), column, list.map(keys, model.key_value))
+    )
+  }?
+  Ok(list.map(parents, fn(parent) {
+    let key = model.key(parent)
+    #(parent, list.filter(found, fn(child) { foreign(child) == key }))
+  }))
+}
+
+/// A model and its filters. Chain scopes before fetching any records.
+class Relation(model: Model(a, key, problem), query: Query) {
+  where(column: String, value: Value) -> Relation(a, key, problem) {
+    Relation(model, equals(query, column, value))
+  }
+
+  filter(column: String, operator: Operator, value: Value) -> Relation(
+    a,
+    key,
+    problem
+  ) {
+    Relation(model, _relation_filter(query, column, operator, value))
+  }
+
+  where_in(column: String, values: List(Value)) -> Relation(a, key, problem) {
+    Relation(model, one_of(query, column, values))
+  }
+
+  order(column: String, descending: Bool) -> Relation(a, key, problem) {
+    Relation(model, order_by(query, column, descending))
+  }
+
+  take(size: Int) -> Relation(a, key, problem) {
+    Relation(model, limit(query, size))
+  }
+
+  skip(size: Int) -> Relation(a, key, problem) {
+    Relation(model, offset(query, size))
+  }
+
+  all() -> Result(List(a), problem) {
+    model.select(query)
+  }
+
+  first() -> Result(Option(a), problem) {
+    model.first(query)
+  }
+
+  count() -> Result(Int, problem) {
+    model.count(query)
+  }
+}
+
+/// Start a fresh scope for a model.
+relation(model: Model(a, key, problem)) -> Relation(a, key, problem) {
+  Relation(model, query())
+}
+
+/// Fetch the first record matching a field.
+find_by(model: Model(a, key, problem), column: String, value: Value) -> Result(
+  Option(a),
+  problem
+) {
+  relation(model).where(column, value).first()
+}
+
+_relation_filter(query: Query, column: String, operator: Operator, value: Value) -> Query {
+  where(query, column, operator, value)
+}
+
+/// A portable row indexed by the column names in the schema.
+class Row(columns: List(#(String, Value))) {
+  get(name: String) -> Result(Value, String) {
+    match list.filter(columns, fn(entry) { entry.0 == name }) {
+      [#(_, value)] -> Ok(value)
+      [] -> Error("Missing column " + name)
+      _ -> Error("Ambiguous column " + name)
+    }
+  }
+}
+
+/// A column after its value type is erased for storage in a schema.
+class Field(name: String, encode: fn(record) -> Value)
+
+/// An equality or comparison tied to the model that declared its column.
+class Predicate(condition: Condition, field: Field(record))
+
+/// An ordering tied to its model.
+class Ordering(order: Order, field: Field(record))
+
+/// A typed column assignment for a partial or bulk update.
+class Assignment(field: Field(record), value: Value)
+
+/// A column and the value to write to it.
+class WriteValue(column: String, value: Value)
+
+/// A column descriptor shares its codec between filtering and row decoding.
+class Column(
+  name: String,
+  extract: fn(record) -> item,
+  encode: fn(item) -> Value,
+  decode: fn(Value) -> Result(item, String)
+) {
+  field() -> Field(record) {
+    Field(name, fn(record) { encode(extract(record)) })
+  }
+
+  read(row: Row) -> Result(item, String) {
+    let found = row.get(name)?
+    decode(found)
+  }
+
+  set(value: item) -> Assignment(record) {
+    Assignment(field(), encode(value))
+  }
+
+  eq(value: item) -> Predicate(record) {
+    Predicate(Compare(name, Operator.Equal, encode(value)), field())
+  }
+
+  gte(value: item) -> Predicate(record) {
+    Predicate(Compare(name, Operator.GreaterOrEqual, encode(value)), field())
+  }
+
+  in_list(values: List(item)) -> Predicate(record) {
+    Predicate(OneOf(name, list.map(values, encode)), field())
+  }
+
+  asc() -> Ordering(record) {
+    Ordering(Order(name, False), field())
+  }
+
+  desc() -> Ordering(record) {
+    Ordering(Order(name, True), field())
+  }
+}
+
+/// Match a literal substring. SQL wildcard characters in the input are escaped.
+contains(column: Column(record, String), text: String) -> Predicate(record) {
+  _contains(column.name, column.field(), text)
+}
+
+_contains(name: String, field: Field(record), text: String) -> Predicate(record) {
+  let escaped = text
+  |> string.replace("!", "!!")
+  |> string.replace("%", "!%")
+  |> string.replace("_", "!_")
+  Predicate(Contains(name, "%" + escaped + "%"), field)
+}
+
+/// A condition that a text column contains a literal substring.
+class Contains(column: String, pattern: String) is Condition
+
+/// A text descriptor adds literal substring matching.
+class TextColumn(record) is Column(record, String) {
+  new(name: String, extract: fn(record) -> String) {
+    super.new(
+      name,
+      extract,
+      fn(value) { Text(value) },
+      fn(value) { _decode_text(name, value) }
+    )
+  }
+
+  contains(text: String) -> Predicate(record) {
+    _contains(name, field(), text)
+  }
+}
+
+/// A text column, read from each record by `extract`. Text columns can
+/// also match substrings with `contains`.
+text_column(name: String, extract: fn(record) -> String) -> TextColumn(record) {
+  TextColumn(name, extract)
+}
+
+/// An integer column, read from each record by `extract`.
+integer_column(name: String, extract: fn(record) -> Int) -> Column(record, Int) {
+  Column(
+    name,
+    extract,
+    fn(value) { Integer(value) },
+    fn(value) { _decode_integer(name, value) }
+  )
+}
+
+/// A floating-point column, read from each record by `extract`.
+real_column(name: String, extract: fn(record) -> Float) -> Column(record, Float) {
+  Column(
+    name,
+    extract,
+    fn(value) { Real(value) },
+    fn(value) { _decode_real(name, value) }
+  )
+}
+
+/// A boolean column. Databases without a boolean type store it as 0 or 1,
+/// and both forms decode.
+boolean_column(name: String, extract: fn(record) -> Bool) -> Column(
+  record,
+  Bool
+) {
+  Column(name, extract, fn(value) { Boolean(value) }, fn(value) {
+    match value {
+      Boolean(flag) -> Ok(flag)
+      Integer(0) -> Ok(False)
+      Integer(1) -> Ok(True)
+      _ -> Error("Expected a boolean in " + name)
+    }
+  })
+}
+
+_decode_text(name: String, value: Value) -> Result(String, String) {
+  match value {
+    Text(text) -> Ok(text)
+    _ -> Error("Expected text in " + name)
+  }
+}
+
+_decode_integer(name: String, value: Value) -> Result(Int, String) {
+  match value {
+    Integer(number) -> Ok(number)
+    _ -> Error("Expected an integer in " + name)
+  }
+}
+
+_decode_real(name: String, value: Value) -> Result(Float, String) {
+  match value {
+    Real(number) -> Ok(number)
+    _ -> Error("Expected a real number in " + name)
+  }
+}
+
+/// Extend a descriptor's codec to an optional field with SQL NULL.
+nullable(column: Column(record, item), extract: fn(record) -> Option(item)) -> Column(
+  record,
+  Option(item)
+) {
+  _nullable_column(column.name, extract, column.encode, column.decode)
+}
+
+_nullable_column(
+  name: String,
+  extract: fn(record) -> Option(item),
+  encode: fn(item) -> Value,
+  decode: fn(Value) -> Result(item, String)
+) -> Column(record, Option(item)) {
+  Column(
+    name,
+    extract,
+    fn(value) {
+      match value {
+        None -> Null()
+        Some(found) -> encode(found)
+      }
+    },
+    fn(value) {
+      match value {
+        Null() -> Ok(None)
+        found -> {
+          let decoded = decode(found)?
+          Ok(Some(decoded))
+        }
+      }
+    }
+  )
+}
+
+/// A nullable text column.
+optional_text(name: String, extract: fn(record) -> Option(String)) -> Column(
+  record,
+  Option(String)
+) {
+  _nullable_column(
+    name,
+    extract,
+    fn(value) { Text(value) },
+    fn(value) { _decode_text(name, value) }
+  )
+}
+
+/// A nullable integer column.
+optional_integer(name: String, extract: fn(record) -> Option(Int)) -> Column(
+  record,
+  Option(Int)
+) {
+  _nullable_column(
+    name,
+    extract,
+    fn(value) { Integer(value) },
+    fn(value) { _decode_integer(name, value) }
+  )
+}
+
+/// A nullable floating-point column.
+optional_real(name: String, extract: fn(record) -> Option(Float)) -> Column(
+  record,
+  Option(Float)
+) {
+  _nullable_column(
+    name,
+    extract,
+    fn(value) { Real(value) },
+    fn(value) { _decode_real(name, value) }
+  )
+}
+
+/// A text field for a schema, when the column needs no query methods.
+text(name: String, extract: fn(record) -> String) -> Field(record) {
+  text_column(name, extract).field()
+}
+
+/// An integer field for a schema, when the column needs no query methods.
+integer(name: String, extract: fn(record) -> Int) -> Field(record) {
+  integer_column(name, extract).field()
+}
+
+/// A table's primary key. Call `generated()` when the database assigns it.
+class PrimaryKey(column: Column(record, key), automatic: Bool) {
+  generated() -> PrimaryKey(record, key) {
+    PrimaryKey(column, True)
+  }
+}
+
+/// A text primary key that the application supplies.
+text_key(name: String, read: fn(record) -> String) -> PrimaryKey(record, String) {
+  PrimaryKey(text_column(name, read), False)
+}
+
+/// An integer primary key. Call `generated()` on it to let the database
+/// assign the value on insert.
+integer_key(name: String, read: fn(record) -> Int) -> PrimaryKey(record, Int) {
+  PrimaryKey(integer_column(name, read), False)
+}
+
+enum Cardinality {
+  BelongsTo,
+  HasOne,
+  HasMany,
+  ManyToMany
+}
+
+/// Inspection data for a join table. SQL generation still belongs to the adapter.
+class JoinTable(table: String, source_column: String, target_column: String)
+
+/// A relationship declaration with its source model attached to its type.
+class Relationship(
+  name: String,
+  cardinality: Cardinality,
+  source: Field(record),
+  target_table: String,
+  target_column: String,
+  nullable: Bool,
+  join: Option(JoinTable)
+)
+
+/// Describe a required link from this record to a parent through a
+/// foreign-key column. Schemas list it so tools can show the relation.
+belongs_to_metadata(
+  name: String,
+  foreign: Column(source, key),
+  target: Schema(parent, key)
+) -> Relationship(source) {
+  Relationship(
+    name,
+    Cardinality.BelongsTo,
+    foreign.field(),
+    target.name,
+    target.primary.column.name,
+    False,
+    None
+  )
+}
+
+/// Describe an optional link to a parent through a nullable foreign key.
+optional_belongs_to_metadata(
+  name: String,
+  foreign: Column(source, Option(key)),
+  target: Schema(parent, key)
+) -> Relationship(source) {
+  Relationship(
+    name,
+    Cardinality.BelongsTo,
+    foreign.field(),
+    target.name,
+    target.primary.column.name,
+    True,
+    None
+  )
+}
+
+/// Describe a single child record that points back at this one.
+has_one_metadata(
+  name: String,
+  source: PrimaryKey(parent, key),
+  foreign: Column(child, key),
+  target: Schema(child, child_key)
+) -> Relationship(parent) {
+  Relationship(
+    name,
+    Cardinality.HasOne,
+    source.column.field(),
+    target.name,
+    foreign.name,
+    False,
+    None
+  )
+}
+
+/// Describe child records that point back at this one.
+has_many_metadata(
+  name: String,
+  source: PrimaryKey(parent, key),
+  foreign: Column(child, key),
+  target: Schema(child, child_key)
+) -> Relationship(parent) {
+  Relationship(
+    name,
+    Cardinality.HasMany,
+    source.column.field(),
+    target.name,
+    foreign.name,
+    False,
+    None
+  )
+}
+
+/// Describe records linked to this one through a join table.
+many_to_many_metadata(
+  name: String,
+  source: PrimaryKey(parent, key),
+  links: Schema(link, link_key),
+  from: Column(link, key),
+  to: Column(link, target_key),
+  target: Schema(related, target_key)
+) -> Relationship(parent) {
+  let join = JoinTable(links.name, from.name, to.name)
+  Relationship(
+    name,
+    Cardinality.ManyToMany,
+    source.column.field(),
+    target.name,
+    target.primary.column.name,
+    False,
+    Some(join)
+  )
+}
+
+/// A database-independent mapping. Building it never opens a connection.
+class Schema(
+  name: String,
+  primary: PrimaryKey(record, key),
+  fields: List(Field(record)),
+  decode: fn(Row) -> Result(record, String),
+  order: List(Order),
+  relationships: List(Relationship(record))
+) {
+  ordered(ordering: List(Ordering(record))) -> Schema(record, key) {
+    let order = list.map(ordering, fn(item) { item.order })
+    Schema(name, primary, fields, decode, order, relationships)
+  }
+
+  /// Keep relationship declarations available without a database connection.
+  with_relationship(relationship: Relationship(record)) -> Schema(record, key) {
+    Schema(
+      name,
+      primary,
+      fields,
+      decode,
+      order,
+      list.append(relationships, relationship)
+    )
+  }
+
+  column_names() -> List(String) {
+    [primary.column.name, ..list.map(fields, fn(field) { field.name })]
+  }
+}
+
+/// Describe a table: its name, primary key, fields, and how a selected row
+/// becomes a record. The row's first value is the key.
+schema(
+  name: String,
+  key: PrimaryKey(record, key),
+  fields: List(Field(record)),
+  decode: fn(Row) -> Result(record, String)
+) -> Schema(record, key) {
+  Schema(name, key, fields, decode, [Order(key.column.name, False)], [])
+}
+
+enum Aggregate {
+  GroupCount,
+  GroupPairCount,
+  Minimum,
+  Maximum,
+  Average,
+  Sum,
+  SumReal,
+  CountDistinct,
+  GroupSum,
+  GroupSumReal,
+  GroupAverage,
+  GroupMinimum,
+  GroupMaximum
+}
+
+/// Wrap a select so aggregates operate on the selected page. Prefer
+/// `aggregate_statement`, which also names the integer type for sums.
+aggregate_sql(
+  aggregate: Aggregate,
+  columns: List(String),
+  tail: String,
+  real_type: String
+) -> String {
+  aggregate_statement(aggregate, columns, tail, real_type, "INTEGER")
+}
+
+/// Wrap a select so aggregates operate on the selected page. `real_type`
+/// and `integer_type` are the database's names for the results of
+/// averages and sums, such as `DOUBLE PRECISION` and `BIGINT`. Grouped
+/// aggregates take the group column first and the measured column second.
+aggregate_statement(
+  aggregate: Aggregate,
+  columns: List(String),
+  tail: String,
+  real_type: String,
+  integer_type: String
+) -> String {
+  let inner = " FROM (SELECT " + string.join(list.unique(columns), ", ") + tail + ") AS norman_page"
+  let qualified = list.map(columns, fn(column) { "norman_page." + column })
+  let sum = fn(value, kind) { "CAST(COALESCE(SUM(" + value + "), 0) AS " + kind + ")" }
+  let average = fn(value) { "CAST(AVG(" + value + ") AS " + real_type + ")" }
+  match #(aggregate, qualified) {
+    #(Aggregate.GroupCount, [value]) -> _group_sql([value], inner)
+    #(Aggregate.GroupPairCount, [left, right]) -> _group_sql(
+      [left, right],
+      inner
+    )
+    #(Aggregate.Minimum, [value]) -> "SELECT MIN(" + value + ") AS norman_value" + inner
+    #(Aggregate.Maximum, [value]) -> "SELECT MAX(" + value + ") AS norman_value" + inner
+    #(Aggregate.Average, [value]) -> "SELECT " + average(value) + " AS norman_value" + inner
+    #(Aggregate.Sum, [value]) -> "SELECT " + sum(value, integer_type) + " AS norman_value" + inner
+    #(Aggregate.SumReal, [value]) -> "SELECT " + sum(value, real_type) + " AS norman_value" + inner
+    #(Aggregate.CountDistinct, [value]) -> "SELECT COUNT(DISTINCT " + value + ") AS norman_value" + inner
+    #(Aggregate.GroupSum, [group, value]) -> _grouped_sql(
+      group,
+      sum(value, integer_type),
+      inner
+    )
+    #(Aggregate.GroupSumReal, [group, value]) -> _grouped_sql(
+      group,
+      sum(value, real_type),
+      inner
+    )
+    #(Aggregate.GroupAverage, [group, value]) -> _grouped_sql(
+      group,
+      average(value),
+      inner
+    )
+    #(Aggregate.GroupMinimum, [group, value]) -> _grouped_sql(
+      group,
+      "MIN(" + value + ")",
+      inner
+    )
+    #(Aggregate.GroupMaximum, [group, value]) -> _grouped_sql(
+      group,
+      "MAX(" + value + ")",
+      inner
+    )
+    _ -> ""
+  }
+}
+
+// One aggregate per group, groups in order with NULL first.
+_grouped_sql(group: String, measure: String, inner: String) -> String {
+  "SELECT " + group + " AS norman_value, " + measure + " AS norman_aggregate" + inner +
+  " GROUP BY " + group + " ORDER BY CASE WHEN " + group + " IS NULL THEN 0 ELSE 1 END, " + group
+}
+
+_group_sql(values: List(String), inner: String) -> String {
+  let aliases = ["norman_value", "norman_second"]
+  let selected = list.map(list.zip(values, aliases), fn(pair) {
+    pair.0 + " AS " + pair.1
+  })
+  let ordering = list.map(values, fn(value) {
+    "CASE WHEN " + value + " IS NULL THEN 0 ELSE 1 END, " + value
+  })
+  "SELECT " + string.join(selected, ", ") + ", COUNT(*) AS norman_count" + inner +
+  " GROUP BY " + string.join(values, ", ") + " ORDER BY " + string.join(
+    ordering,
+    ", "
+  )
+}
+
+/// The column names an adapter selects for an aggregate query.
+aggregate_columns(aggregate: Aggregate) -> List(String) {
+  match aggregate {
+    Aggregate.GroupCount -> ["norman_value", "norman_count"]
+    Aggregate.GroupPairCount -> [
+      "norman_value",
+      "norman_second",
+      "norman_count"
+    ]
+    Aggregate.GroupSum | Aggregate.GroupSumReal | Aggregate.GroupAverage | Aggregate.GroupMinimum | Aggregate.GroupMaximum -> [
+      "norman_value",
+      "norman_aggregate"
+    ]
+    _ -> ["norman_value"]
+  }
+}
+
+enum JoinKind {
+  Inner,
+  Left
+}
+
+/// The filtered source and the two columns needed by a join.
+class JoinSide(
+  table: String,
+  key: String,
+  selected: String,
+  query: Query,
+  default_order: List(Order)
+)
+
+/// A prepared join input carries both key and projection types.
+class JoinInput(
+  side: JoinSide,
+  key_codec: fn(Value) -> Result(key, String),
+  read: fn(Value) -> Result(item, String)
+)
+
+/// The column names an adapter selects for a join query.
+join_columns() -> List(String) {
+  ["norman_left", "norman_right", "norman_matched"]
+}
+
+/// Compose two parameterized sides. Identifiers are quoted by the caller.
+join_sql(
+  kind: JoinKind,
+  left: String,
+  right: String,
+  left_key: String,
+  right_key: String,
+  left_value: String,
+  right_value: String
+) -> String {
+  let left_key = "norman_l." + left_key
+  let right_key = "norman_r." + right_key
+  let join = match kind {
+    JoinKind.Inner -> " INNER JOIN "
+    JoinKind.Left -> " LEFT JOIN "
+  }
+  "SELECT norman_l." + left_value + " AS norman_left, norman_r." + right_value +
+  " AS norman_right, CASE WHEN " + right_key + " IS NULL THEN 0 ELSE 1 END AS norman_matched" +
+  " FROM (" + left + ") AS norman_l" + join + "(" + right + ") AS norman_r ON " +
+  left_key + " = " + right_key + " ORDER BY " + left_key + ", " + right_key
+}
+
+enum EventStage {
+  Start,
+  Stop,
+  Failed
+}
+
+/// Telemetry exposes timing and operation names without SQL or bound values.
+class Event(
+  table: String,
+  operation: String,
+  stage: EventStage,
+  elapsed_ms: Int
+)
+
+/// The adapter selects only the requested columns and exposes their names.
+class ProjectionSource(
+  table: String,
+  default_order: List(Order),
+  writable: List(String),
+  join: fn(JoinKind, JoinSide, JoinSide) -> Result(List(Row), problem),
+  write: fn(Query, Option(List(WriteValue))) -> Result(Nil, problem),
+  fetch: fn(Query, List(String), Bool) -> Result(List(Row), problem),
+  aggregate: fn(Query, List(String), Aggregate) -> Result(List(Row), problem),
+  decoding_error: fn(String) -> problem,
+  invalid_query: fn(String) -> problem,
+  observer: Option(fn(Event) -> Nil)
+) {
+  observed(report: fn(Event) -> Nil) -> ProjectionSource(problem) {
+    ProjectionSource(
+      table,
+      default_order,
+      writable,
+      join,
+      write,
+      fetch,
+      aggregate,
+      decoding_error,
+      invalid_query,
+      Some(report)
+    )
+  }
+}
+
+_measure(
+  source: ProjectionSource(problem),
+  operation: String,
+  work: fn() -> Result(item, failure)
+) -> Result(item, failure) {
+  match source.observer {
+    None -> work()
+    Some(report) -> {
+      observe_operation(source.table, operation, report, work)
+    }
+  }
+}
+
+/// Report a database operation without exposing its SQL or parameters.
+observe_operation(
+  scope: String,
+  operation: String,
+  report: fn(Event) -> Nil,
+  work: fn() -> Result(item, failure)
+) -> Result(item, failure) {
+  let start = time.monotonic_now()
+  report(Event(scope, operation, EventStage.Start, 0))
+  let outcome = work()
+  let elapsed = start.duration_until(time.monotonic_now()).as_milliseconds()
+  let stage = match outcome {
+    Ok(_) -> EventStage.Stop
+    Error(_) -> EventStage.Failed
+  }
+  report(Event(scope, operation, stage, elapsed))
+  outcome
+}
+
+/// A query that decodes selected columns instead of reading whole records.
+class Projection(run: fn(Bool) -> Result(List(item), problem), unique: Bool) {
+  /// Deduplicate projected values in SQL before applying the page window.
+  distinct() -> Projection(item, problem) {
+    Projection(run, True)
+  }
+
+  all() -> Result(List(item), problem) {
+    run(unique)
+  }
+}
+
+/// An immutable query. Constructing one performs no database work.
+class Selection(
+  model: Model(record, key, problem),
+  statement: Query,
+  projection: ProjectionSource(problem)
+) {
+  where(predicate: Predicate(record)) -> Selection(record, key, problem) {
+    Selection(
+      model,
+      Query(
+        list.append(statement.conditions, predicate.condition),
+        statement.order,
+        statement.limit,
+        statement.offset
+      ),
+      projection
+    )
+  }
+
+  /// Prepare another filtered selection as an input to a projected join.
+  join_on(key: Column(record, item), selected: Column(record, output)) -> JoinInput(
+    item,
+    output
+  ) {
+    JoinInput(
+      JoinSide(
+        projection.table,
+        key.name,
+        selected.name,
+        statement,
+        projection.default_order
+      ),
+      key.decode,
+      selected.decode
+    )
+  }
+
+  /// Return projected values for every matching pair of rows.
+  inner_join(
+    key: Column(record, item),
+    selected: Column(record, left),
+    right: JoinInput(item, other)
+  ) -> Result(List(#(left, other)), problem) {
+    let source = join_on(key, selected)
+    let rows = _measure(projection, "join", fn() {
+      projection.join(JoinKind.Inner, source.side, right.side)
+    })?
+    _decode_join(projection, rows, fn(row) {
+      let left = selected.decode(row.get("norman_left")?)?
+      let right = right.read(row.get("norman_right")?)?
+      Ok(#(left, right))
+    })
+  }
+
+  /// Keep unmatched rows and return None for their right-hand projection.
+  left_join(
+    key: Column(record, item),
+    selected: Column(record, left),
+    right: JoinInput(item, other)
+  ) -> Result(List(#(left, Option(other))), problem) {
+    let source = join_on(key, selected)
+    let rows = _measure(projection, "join", fn() {
+      projection.join(JoinKind.Left, source.side, right.side)
+    })?
+    _decode_join(projection, rows, fn(row) {
+      let left = selected.decode(row.get("norman_left")?)?
+      match row.get("norman_matched")? {
+        Integer(0) -> Ok(#(left, None))
+        Integer(1) -> {
+          let right = right.read(row.get("norman_right")?)?
+          Ok(#(left, Some(right)))
+        }
+        _ -> Error("Expected a join match marker")
+      }
+    })
+  }
+
+  /// Use a compatible column from another query as a SQL membership filter.
+  where_in_subquery(column: Column(record, item), subquery: Subquery(item)) -> Selection(
+    record,
+    key,
+    problem
+  ) {
+    where(Predicate(InSubquery(column.name, subquery.plan), column.field()))
+  }
+
+  /// Compare with the first value of another selection, in its query order.
+  /// A source with no rows compares as SQL NULL.
+  where_scalar(
+    column: Column(record, item),
+    operator: Operator,
+    subquery: Subquery(item)
+  ) -> Selection(record, key, problem) {
+    let source = subquery.plan
+    let size = match source.query.limit {
+      Some(count) if count <= 0 -> 0
+      _ -> 1
+    }
+    let plan = SubqueryPlan(
+      source.table,
+      source.column,
+      _set_limit(source.query, size),
+      source.default_order
+    )
+    where(
+      Predicate(ScalarComparison(column.name, operator, plan), column.field())
+    )
+  }
+
+  /// Keep rows for which `related` has at least one row whose column
+  /// equals this row's `column`: authors with a book, say. `related`
+  /// keeps its own filters; its order and page are ignored.
+  ///
+  /// ```pooka
+  /// module main
+  ///
+  /// import norman
+  /// import norman/sqlite
+  /// import sqliter
+  /// import sqliter/value
+  ///
+  /// class Author(id: Int, name: String)
+  ///
+  /// class Book(id: Int, author: Int, pages: Int)
+  ///
+  /// author_id() -> norman.Column(Author, Int) {
+  ///   norman.integer_column("id", fn(author: Author) { author.id })
+  /// }
+  ///
+  /// author() -> norman.Column(Book, Int) {
+  ///   norman.integer_column("author_id", fn(book: Book) { book.author })
+  /// }
+  ///
+  /// pages() -> norman.Column(Book, Int) {
+  ///   norman.integer_column("pages", fn(book: Book) { book.pages })
+  /// }
+  ///
+  /// authors_schema() -> norman.Schema(Author, Int) {
+  ///   let id = norman.integer_key("id", fn(author: Author) { author.id }).generated()
+  ///   let name = norman.text_column("name", fn(author: Author) { author.name })
+  ///   norman.schema("authors", id, [name.field()], fn(row) {
+  ///     Ok(Author(id.column.read(row)?, name.read(row)?))
+  ///   })
+  /// }
+  ///
+  /// books_schema() -> norman.Schema(Book, Int) {
+  ///   let id = norman.integer_key("id", fn(book: Book) { book.id }).generated()
+  ///   norman.schema("books", id, [author().field(), pages().field()], fn(row) {
+  ///     Ok(Book(id.column.read(row)?, author().read(row)?, pages().read(row)?))
+  ///   })
+  /// }
+  ///
+  /// main() {
+  ///   let outcome = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+  ///     let _ = sqliter.execute(db, "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)", value.none())?
+  ///     let _ = sqliter.execute(db, "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL, pages INTEGER NOT NULL)", value.none())?
+  ///     let authors = sqlite.table(db, authors_schema())
+  ///     let books = sqlite.table(db, books_schema())
+  ///     let _ = authors.insert(Author(0, "Eliot"))?
+  ///     let _ = authors.insert(Author(0, "Austen"))?
+  ///     let _ = books.insert(Book(0, 1, 723))?
+  ///     let _ = books.insert(Book(0, 2, 474))?
+  ///     let _ = books.insert(Book(0, 2, 245))?
+  ///     let long = books.query().where(pages().gte(700)).subquery(author())
+  ///     authors.query().where_exists(author_id(), long).all()
+  ///   })
+  ///   assert outcome == Ok([Author(1, "Eliot")])
+  /// }
+  /// ```
+  where_exists(column: Column(record, item), related: Subquery(item)) -> Selection(
+    record,
+    key,
+    problem
+  ) {
+    where(
+      Predicate(
+        Exists(projection.table, column.name, related.plan, False),
+        column.field()
+      )
+    )
+  }
+
+  /// Keep rows for which `related` has no matching row.
+  where_not_exists(column: Column(record, item), related: Subquery(item)) -> Selection(
+    record,
+    key,
+    problem
+  ) {
+    where(
+      Predicate(
+        Exists(projection.table, column.name, related.plan, True),
+        column.field()
+      )
+    )
+  }
+
+  /// Prepare a single-column subquery without executing it.
+  subquery(column: Column(record, item)) -> Subquery(item) {
+    Subquery(
+      SubqueryPlan(
+        projection.table,
+        column.name,
+        statement,
+        projection.default_order
+      ),
+      column.decode
+    )
+  }
+
+  order_by(ordering: Ordering(record)) -> Selection(record, key, problem) {
+    Selection(model, _add_order(statement, ordering.order), projection)
+  }
+
+  limit(size: Int) -> Selection(record, key, problem) {
+    Selection(model, _set_limit(statement, size), projection)
+  }
+
+  offset(size: Int) -> Selection(record, key, problem) {
+    Selection(model, _set_offset(statement, size), projection)
+  }
+
+  /// Update selected fields on a filtered scope in one statement.
+  update_all(assignments: List(Assignment(record))) -> Result(Nil, problem) {
+    _write_selection(projection, statement, Some(assignments))
+  }
+
+  /// Delete the rows in a filtered scope in one statement.
+  delete_all() -> Result(Nil, problem) {
+    _write_selection(projection, statement, None)
+  }
+
+  /// Select and decode one typed column.
+  project(column: Column(record, item)) -> Projection(item, problem) {
+    _project(projection, statement, [column.name], column.read)
+  }
+
+  /// Select two typed columns in a single query.
+  project_pair(left: Column(record, first), right: Column(record, second)) -> Projection(
+    #(first, second),
+    problem
+  ) {
+    let names = match left.name == right.name {
+      True -> [left.name]
+      False -> [left.name, right.name]
+    }
+    _project(projection, statement, names, fn(row) {
+      let left = left.read(row)?
+      let right = right.read(row)?
+      Ok(#(left, right))
+    })
+  }
+
+  /// Count rows per value in the selected page, including a group for NULL.
+  count_by(column: Column(record, item)) -> Result(List(#(item, Int)), problem) {
+    let rows = _measure(projection, "count_by", fn() {
+      projection.aggregate(statement, [column.name], Aggregate.GroupCount)
+    })?
+    list.try_map(rows, fn(row) {
+      let decoded = _decode_group(column, row)
+      match decoded {
+        Ok(group) -> Ok(group)
+        Error(message) -> Error(projection.decoding_error(message))
+      }
+    })
+  }
+
+  /// Count each pair of projected values in the selected page.
+  count_by_pair(left: Column(record, first), right: Column(record, second)) -> Result(
+    List(#(#(first, second), Int)),
+    problem
+  ) {
+    let rows = _measure(projection, "count_by_pair", fn() {
+      projection.aggregate(
+        statement,
+        [left.name, right.name],
+        Aggregate.GroupPairCount
+      )
+    })?
+    list.try_map(rows, fn(row) {
+      let decoded = _decode_group_pair(left, right, row)
+      match decoded {
+        Ok(group) -> Ok(group)
+        Error(message) -> Error(projection.decoding_error(message))
+      }
+    })
+  }
+
+  /// Average an integer field as a floating-point result.
+  average(column: Column(record, Int)) -> Result(Option(Float), problem) {
+    _average(projection, statement, column.name)
+  }
+
+  /// Average a real field. An empty page yields None.
+  average_real(column: Column(record, Float)) -> Result(Option(Float), problem) {
+    _average(projection, statement, column.name)
+  }
+
+  /// The lowest integer in the selected page. An empty page yields None.
+  minimum(column: Column(record, Int)) -> Result(Option(Int), problem) {
+    _integer_extreme(projection, statement, column.name, Aggregate.Minimum)
+  }
+
+  /// The highest integer in the selected page. An empty page yields None.
+  maximum(column: Column(record, Int)) -> Result(Option(Int), problem) {
+    _integer_extreme(projection, statement, column.name, Aggregate.Maximum)
+  }
+
+  /// The total of an integer field in the selected page; 0 when empty.
+  sum(column: Column(record, Int)) -> Result(Int, problem) {
+    let rows = _measure(projection, "sum", fn() {
+      projection.aggregate(statement, [column.name], Aggregate.Sum)
+    })?
+    match rows {
+      [Row([#(_, Integer(number))])] -> Ok(number)
+      _ -> Error(projection.decoding_error("Expected a single integer sum"))
+    }
+  }
+
+  /// The total of a real field in the selected page; 0.0 when empty.
+  sum_real(column: Column(record, Float)) -> Result(Float, problem) {
+    let rows = _measure(projection, "sum", fn() {
+      projection.aggregate(statement, [column.name], Aggregate.SumReal)
+    })?
+    match rows {
+      [Row([#(_, found)])] -> match _real(found) {
+        Ok(number) -> Ok(number)
+        Error(message) -> Error(projection.decoding_error(message))
+      }
+      _ -> Error(projection.decoding_error("Expected a single real sum"))
+    }
+  }
+
+  /// How many different non-NULL values a field has in the selected page.
+  count_distinct(column: Column(record, item)) -> Result(Int, problem) {
+    let rows = _measure(projection, "count_distinct", fn() {
+      projection.aggregate(statement, [column.name], Aggregate.CountDistinct)
+    })?
+    match rows {
+      [Row([#(_, Integer(number))])] -> Ok(number)
+      _ -> Error(projection.decoding_error("Expected a single distinct count"))
+    }
+  }
+
+  /// The lowest value of any field in the selected page, by the
+  /// database's ordering. An empty page yields None.
+  lowest(column: Column(record, item)) -> Result(Option(item), problem) {
+    _extreme(projection, statement, column, Aggregate.Minimum)
+  }
+
+  /// The highest value of any field in the selected page.
+  highest(column: Column(record, item)) -> Result(Option(item), problem) {
+    _extreme(projection, statement, column, Aggregate.Maximum)
+  }
+
+  /// The total of `value` per value of `group`, NULL group first.
+  sum_by(group: Column(record, g), value: Column(record, Int)) -> Result(
+    List(#(g, Int)),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupSum,
+      fn(found) {
+        match found {
+          Integer(number) -> Ok(number)
+          _ -> Error("Expected an integer sum")
+        }
+      }
+    )
+  }
+
+  /// The real total of `value` per value of `group`.
+  sum_real_by(group: Column(record, g), value: Column(record, Float)) -> Result(
+    List(#(g, Float)),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupSumReal,
+      _real
+    )
+  }
+
+  /// The average of an integer `value` per value of `group`. A group whose
+  /// values are all NULL averages to None.
+  average_by(group: Column(record, g), value: Column(record, Int)) -> Result(
+    List(#(g, Option(Float))),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupAverage,
+      _optional_real
+    )
+  }
+
+  /// The average of a real `value` per value of `group`.
+  average_real_by(group: Column(record, g), value: Column(record, Float)) -> Result(
+    List(#(g, Option(Float))),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupAverage,
+      _optional_real
+    )
+  }
+
+  /// The lowest `value` per value of `group`.
+  lowest_by(group: Column(record, g), value: Column(record, item)) -> Result(
+    List(#(g, Option(item))),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupMinimum,
+      fn(found) {
+        _optional(value, found)
+      }
+    )
+  }
+
+  /// The highest `value` per value of `group`.
+  highest_by(group: Column(record, g), value: Column(record, item)) -> Result(
+    List(#(g, Option(item))),
+    problem
+  ) {
+    _grouped(
+      projection,
+      statement,
+      group,
+      value.name,
+      Aggregate.GroupMaximum,
+      fn(found) {
+        _optional(value, found)
+      }
+    )
+  }
+
+  /// Walk every matching record in key order, `size` at a time, without
+  /// holding them all: each batch is one query that starts after the last
+  /// key seen. Stops at the first error `visit` returns. Returns how many
+  /// records were visited. The selection must not set its own order, limit
+  /// or offset.
+  each_batch(size: Int, visit: fn(List(record)) -> Result(Nil, problem)) -> Result(
+    Int,
+    problem
+  ) {
+    match #(statement.order, statement.limit, statement.offset, size > 0) {
+      #([], None, 0, True) -> _batches(
+        model,
+        projection,
+        statement,
+        size,
+        None,
+        0,
+        visit
+      )
+      #(_, _, _, False) -> Error(
+        projection.invalid_query("A batch needs at least one record")
+      )
+      _ -> Error(
+        projection.invalid_query(
+          "each_batch walks in key order; leave out order_by, limit and offset"
+        )
+      )
+    }
+  }
+
+  /// Load an association only when the caller executes the query.
+  preload(association: Association(record, related, problem)) -> Preloaded(
+    record,
+    related,
+    problem
+  ) {
+    Preloaded(fn() {
+      let records = _measure(projection, "select", fn() {
+        model.select(statement)
+      })?
+      association.load(records)
+    })
+  }
+
+  all() -> Result(List(record), problem) {
+    _measure(projection, "select", fn() { model.select(statement) })
+  }
+
+  first() -> Result(Option(record), problem) {
+    _measure(projection, "first", fn() { model.first(statement) })
+  }
+
+  count() -> Result(Int, problem) {
+    _measure(projection, "count", fn() { model.count(statement) })
+  }
+}
+
+_decode_join(
+  source: ProjectionSource(problem),
+  rows: List(Row),
+  decode: fn(Row) -> Result(item, String)
+) -> Result(List(item), problem) {
+  list.try_map(rows, fn(row) {
+    match decode(row) {
+      Ok(item) -> Ok(item)
+      Error(message) -> Error(source.decoding_error(message))
+    }
+  })
+}
+
+_write_selection(
+  source: ProjectionSource(problem),
+  statement: Query,
+  assignments: Option(List(Assignment(record)))
+) -> Result(Nil, problem) {
+  match #(statement.conditions, statement.limit, statement.offset) {
+    #([], _, _) -> Error(source.invalid_query("Bulk writes require a filter"))
+    #(_, None, 0) -> match assignments {
+      None -> _measure(source, "delete_all", fn() {
+        source.write(statement, None)
+      })
+      Some(values) -> {
+        let names = list.map(values, fn(value) { value.field.name })
+        match names != [] && names == list.unique(names) &&
+        list.all(names, fn(name) { list.contains(source.writable, name) }) {
+          True -> {
+            let bindings = list.map(values, fn(value) {
+              WriteValue(value.field.name, value.value)
+            })
+            _measure(source, "update_fields", fn() {
+              source.write(statement, Some(bindings))
+            })
+          }
+          False -> Error(
+            source.invalid_query(
+              "Supply unique, writable columns for the update"
+            )
+          )
+        }
+      }
+    }
+    _ -> Error(source.invalid_query("Bulk writes do not support pagination"))
+  }
+}
+
+_decode_group(column: Column(record, item), row: Row) -> Result(
+  #(item, Int),
+  String
+) {
+  let value = row.get("norman_value")?
+  let key = column.decode(value)?
+  let count = _group_count(row)?
+  Ok(#(key, count))
+}
+
+_decode_group_pair(
+  left: Column(record, first),
+  right: Column(record, second),
+  row: Row
+) -> Result(#(#(first, second), Int), String) {
+  let left_value = row.get("norman_value")?
+  let right_value = row.get("norman_second")?
+  let pair = #(left.decode(left_value)?, right.decode(right_value)?)
+  let count = _group_count(row)?
+  Ok(#(pair, count))
+}
+
+_group_count(row: Row) -> Result(Int, String) {
+  match row.get("norman_count")? {
+    Integer(count) -> Ok(count)
+    _ -> Error("Expected an integer group count")
+  }
+}
+
+_extreme(
+  source: ProjectionSource(problem),
+  query: Query,
+  column: Column(record, item),
+  aggregate: Aggregate
+) -> Result(Option(item), problem) {
+  let rows = _measure(source, "bounds", fn() {
+    source.aggregate(query, [column.name], aggregate)
+  })?
+  match rows {
+    [Row([#(_, found)])] -> match _optional(column, found) {
+      Ok(value) -> Ok(value)
+      Error(message) -> Error(source.decoding_error(message))
+    }
+    _ -> Error(source.decoding_error("Expected a single aggregate result"))
+  }
+}
+
+_optional(column: Column(record, item), found: Value) -> Result(
+  Option(item),
+  String
+) {
+  match found {
+    Null() -> Ok(None)
+    _ -> {
+      let value = column.decode(found)?
+      Ok(Some(value))
+    }
+  }
+}
+
+_real(found: Value) -> Result(Float, String) {
+  match found {
+    Real(number) -> Ok(number)
+    Integer(number) -> match int.to_float(number) {
+      Ok(converted) -> Ok(converted)
+      Error(_) -> Error("The aggregate is too large for a float")
+    }
+    _ -> Error("Expected a real aggregate")
+  }
+}
+
+_optional_real(found: Value) -> Result(Option(Float), String) {
+  match found {
+    Null() -> Ok(None)
+    _ -> {
+      let number = _real(found)?
+      Ok(Some(number))
+    }
+  }
+}
+
+_grouped(
+  source: ProjectionSource(problem),
+  query: Query,
+  group: Column(record, g),
+  value: String,
+  aggregate: Aggregate,
+  read: fn(Value) -> Result(out, String)
+) -> Result(List(#(g, out)), problem) {
+  let rows = _measure(source, "group", fn() {
+    source.aggregate(query, [group.name, value], aggregate)
+  })?
+  list.try_map(rows, fn(row) {
+    match _group_row(row, group, read) {
+      Ok(pair) -> Ok(pair)
+      Error(message) -> Error(source.decoding_error(message))
+    }
+  })
+}
+
+_group_row(
+  row: Row,
+  group: Column(record, g),
+  read: fn(Value) -> Result(out, String)
+) -> Result(
+  #(g, out),
+  String
+) {
+  let key = group.decode(row.get("norman_value")?)?
+  let measured = read(row.get("norman_aggregate")?)?
+  Ok(#(key, measured))
+}
+
+_batches(
+  model: Model(record, key, problem),
+  source: ProjectionSource(problem),
+  base: Query,
+  size: Int,
+  after: Option(key),
+  seen: Int,
+  visit: fn(List(record)) -> Result(Nil, problem)
+) -> Result(Int, problem) {
+  let page = match after {
+    Some(last) -> where(
+      base,
+      model.key_column(),
+      Operator.Greater,
+      model.key_value(last)
+    )
+    None -> base
+  }
+  let page = limit(order_by(page, model.key_column(), False), size)
+  let records = _measure(source, "batch", fn() { model.select(page) })?
+  match records {
+    [] -> Ok(seen)
+    _ -> {
+      visit(records)?
+      let count = seen + list.length(records)
+      match #(list.length(records) < size, list.last(records)) {
+        #(False, Some(last)) -> _batches(
+          model,
+          source,
+          base,
+          size,
+          Some(model.key(last)),
+          count,
+          visit
+        )
+        _ -> Ok(count)
+      }
+    }
+  }
+}
+
+_average(source: ProjectionSource(problem), query: Query, column: String) -> Result(
+  Option(Float),
+  problem
+) {
+  let rows = _measure(source, "average", fn() {
+    source.aggregate(query, [column], Aggregate.Average)
+  })?
+  match rows {
+    [Row([#(_, Real(number))])] -> Ok(Some(number))
+    [Row([#(_, Null())])] -> Ok(None)
+    _ -> Error(source.decoding_error("Expected a single real aggregate result"))
+  }
+}
+
+_integer_extreme(
+  source: ProjectionSource(problem),
+  query: Query,
+  column: String,
+  aggregate: Aggregate
+) -> Result(Option(Int), problem) {
+  let rows = _measure(source, "bounds", fn() {
+    source.aggregate(query, [column], aggregate)
+  })?
+  match rows {
+    [Row([#(_, Integer(number))])] -> Ok(Some(number))
+    [Row([#(_, Null())])] -> Ok(None)
+    _ -> Error(
+      source.decoding_error("Expected a single integer aggregate result")
+    )
+  }
+}
+
+_project(
+  source: ProjectionSource(problem),
+  query: Query,
+  names: List(String),
+  decode: fn(Row) -> Result(item, String)
+) -> Projection(item, problem) {
+  Projection(
+    fn(distinct) {
+      let query = match distinct {
+        True -> _distinct_order(source, query, names)
+        False -> Ok(query)
+      }?
+      let rows = _measure(source, "project", fn() {
+        source.fetch(query, names, distinct)
+      })?
+      list.try_map(rows, fn(row) {
+        match decode(row) {
+          Ok(value) -> Ok(value)
+          Error(message) -> Error(source.decoding_error(message))
+        }
+      })
+    },
+    False
+  )
+}
+
+_distinct_order(
+  source: ProjectionSource(problem),
+  query: Query,
+  names: List(String)
+) -> Result(Query, problem) {
+  let visible = fn(order: Order) { list.contains(names, order.column) }
+  match list.all(query.order, visible) {
+    False -> Error(
+      source.invalid_query("DISTINCT can only order by projected columns")
+    )
+    True -> {
+      let ordered = list.map(query.order, fn(order) { order.column })
+      let remaining = list.filter(names, fn(name) {
+        !list.contains(ordered, name)
+      })
+      let order = list.concat(query.order, list.map(remaining, fn(name) {
+        Order(name, False)
+      }))
+      Ok(Query(query.conditions, order, query.limit, query.offset))
+    }
+  }
+}
+
+_add_order(statement: Query, order: Order) -> Query {
+  Query(
+    statement.conditions,
+    list.append(statement.order, order),
+    statement.limit,
+    statement.offset
+  )
+}
+
+_set_limit(statement: Query, size: Int) -> Query {
+  limit(statement, size)
+}
+
+_set_offset(statement: Query, size: Int) -> Query {
+  offset(statement, size)
+}
+
+/// Binds a model mapping to an adapter. Records remain ordinary Pooka classes.
+class Repository(
+  model: Model(record, key, problem),
+  projection: ProjectionSource(problem)
+) {
+  /// Return a repository that reports timing to a caller-owned observer.
+  observed(report: fn(Event) -> Nil) -> Repository(record, key, problem) {
+    Repository(model, projection.observed(report))
+  }
+
+  /// Update by primary key and report whether a row matched.
+  update_matched(record: record) -> Result(Bool, problem) {
+    Error(
+      projection.invalid_query("This adapter does not report matched updates")
+    )
+  }
+
+  /// Supply the adapter's matched-update operation without changing Model.
+  with_matched_update(run: fn(record) -> Result(Bool, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, Some(run), None, None)
+  }
+
+  /// Insert a batch in one statement. Generated-key schemas let the database
+  /// assign IDs. Use `insert` when you need the returned record.
+  insert_many(records: List(record)) -> Result(Nil, problem) {
+    match records {
+      [] -> Ok(Nil)
+      _ -> Error(
+        projection.invalid_query("This adapter does not support bulk inserts")
+      )
+    }
+  }
+
+  with_bulk_insert(run: fn(List(record)) -> Result(Nil, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, None, Some(run), None)
+  }
+
+  /// Insert the record, or update every field of the row that already has
+  /// its key, in one statement. Returns the stored record. On MySQL a
+  /// clash with any unique key, not only the primary one, updates that row.
+  upsert(record: record) -> Result(record, problem) {
+    let _ = record
+    Error(projection.invalid_query("This adapter does not support upserts"))
+  }
+
+  with_upsert(run: fn(record) -> Result(record, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, None, None, Some(run))
+  }
+
+  query() -> Selection(record, key, problem) {
+    Selection(model, _empty_query(), projection)
+  }
+
+  all() -> Result(List(record), problem) {
+    _measure(projection, "select", model.all)
+  }
+
+  find(key: key) -> Result(Option(record), problem) {
+    _measure(projection, "find", fn() { model.find(key) })
+  }
+
+  find_by(column: Column(record, item), value: item) -> Result(
+    Option(record),
+    problem
+  ) {
+    query().where(column.eq(value)).first()
+  }
+
+  insert(record: record) -> Result(record, problem) {
+    _measure(projection, "insert", fn() { model.create(record) })
+  }
+
+  update(record: record) -> Result(Nil, problem) {
+    _measure(projection, "update", fn() { model.update(record) })
+  }
+
+  delete(key: key) -> Result(Nil, problem) {
+    _measure(projection, "delete", fn() { model.delete(key) })
+  }
+
+  /// Update only the given fields on one record.
+  patch(key: key, assignments: List(Assignment(record))) -> Result(Nil, problem) {
+    let statement = equals(
+      _empty_query(),
+      model.key_column(),
+      model.key_value(key)
+    )
+    _write_selection(projection, statement, Some(assignments))
+  }
+
+  /// Validate before inserting. Invalid changes never reach the adapter.
+  insert_changes(changes: Changeset(record)) -> Result(
+    record,
+    WriteError(problem)
+  ) {
+    _persist_changes(changes, insert)
+  }
+
+  /// Validate before updating and preserve any adapter failure.
+  update_changes(changes: Changeset(record)) -> Result(Nil, WriteError(problem)) {
+    _persist_changes(changes, update)
+  }
+
+  dynamic() -> Relation(record, key, problem) {
+    relation(model)
+  }
+}
+
+class _WritableRepository(record, key, problem) is Repository(
+  record,
+  key,
+  problem
+) {
+  let matched: Option(fn(record) -> Result(Bool, problem))
+  let bulk: Option(fn(List(record)) -> Result(Nil, problem))
+  let upserting: Option(fn(record) -> Result(record, problem))
+
+  new(
+    model: Model(record, key, problem),
+    projection: ProjectionSource(problem),
+    matched: Option(fn(record) -> Result(Bool, problem)),
+    bulk: Option(fn(List(record)) -> Result(Nil, problem)),
+    upserting: Option(fn(record) -> Result(record, problem))
+  ) {
+    super.new(model, projection)
+    self.matched = matched
+    self.bulk = bulk
+    self.upserting = upserting
+  }
+
+  upsert(record: record) -> Result(record, problem) {
+    match upserting {
+      Some(run) -> _measure(projection, "upsert", fn() { run(record) })
+      None -> super.upsert(record)
+    }
+  }
+
+  with_upsert(run: fn(record) -> Result(record, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, matched, bulk, Some(run))
+  }
+
+  update_matched(record: record) -> Result(Bool, problem) {
+    match matched {
+      Some(run) -> _measure(projection, "update", fn() { run(record) })
+      None -> super.update_matched(record)
+    }
+  }
+
+  insert_many(records: List(record)) -> Result(Nil, problem) {
+    match #(records, bulk) {
+      #([], _) -> Ok(Nil)
+      #(_, Some(run)) -> _measure(projection, "insert_many", fn() {
+        run(records)
+      })
+      _ -> super.insert_many(records)
+    }
+  }
+
+  with_matched_update(run: fn(record) -> Result(Bool, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, Some(run), bulk, upserting)
+  }
+
+  with_bulk_insert(run: fn(List(record)) -> Result(Nil, problem)) -> Repository(
+    record,
+    key,
+    problem
+  ) {
+    _WritableRepository(model, projection, matched, Some(run), upserting)
+  }
+
+  observed(report: fn(Event) -> Nil) -> Repository(record, key, problem) {
+    _WritableRepository(
+      model,
+      projection.observed(report),
+      matched,
+      bulk,
+      upserting
+    )
+  }
+}
+
+/// Keep an entire bulk statement within the portable parameter budget.
+bulk_fits(rows: Int, columns: Int) -> Bool {
+  columns > 0 && rows * columns <= 999
+}
+
+_empty_query() -> Query {
+  query()
+}
+
+/// A validation message attached to a field in a proposed record.
+class FieldError(field: String, message: String)
+
+/// Validation keeps the original and proposed records available to the caller.
+class Changeset(
+  original: Option(record),
+  proposed: record,
+  errors: List(FieldError)
+) {
+  /// Append a validation message when a typed field fails a check.
+  validate(
+    column: Column(record, item),
+    accepts: fn(item) -> Bool,
+    message: String
+  ) -> Changeset(record) {
+    match accepts(column.extract(proposed)) {
+      True -> Changeset(original, proposed, errors)
+      False -> Changeset(
+        original,
+        proposed,
+        list.append(errors, FieldError(column.name, message))
+      )
+    }
+  }
+
+  require(column: Column(record, String), message: String) -> Changeset(record) {
+    validate(column, fn(value) { string.trim(value) != "" }, message)
+  }
+
+  validate_length(
+    column: Column(record, String),
+    minimum: Int,
+    maximum: Int,
+    message: String
+  ) -> Changeset(record) {
+    validate(
+      column,
+      fn(value) {
+        let size = string.length(value)
+        size >= minimum && size <= maximum
+      },
+      message
+    )
+  }
+
+  validate_range(
+    column: Column(record, Int),
+    minimum: Int,
+    maximum: Int,
+    message: String
+  ) -> Changeset(record) {
+    validate(
+      column,
+      fn(value) { value >= minimum && value <= maximum },
+      message
+    )
+  }
+
+  /// Accept a calendar date written as YYYY-MM-DD.
+  validate_date(column: Column(record, String), message: String) -> Changeset(
+    record
+  ) {
+    validate(column, _calendar_date, message)
+  }
+
+  /// Require an optional field to contain a value.
+  require_present(column: Column(record, Option(item)), message: String) -> Changeset(
+    record
+  ) {
+    validate(column, fn(value) { value != None }, message)
+  }
+
+  /// Accept one of a caller-supplied set of typed values.
+  validate_inclusion(
+    column: Column(record, item),
+    allowed: List(item),
+    message: String
+  ) -> Changeset(record) {
+    validate(column, fn(value) { list.contains(allowed, value) }, message)
+  }
+
+  /// Reject values in a caller-supplied set.
+  validate_exclusion(
+    column: Column(record, item),
+    denied: List(item),
+    message: String
+  ) -> Changeset(record) {
+    validate(column, fn(value) { !list.contains(denied, value) }, message)
+  }
+
+  result() -> Result(record, List(FieldError)) {
+    match errors {
+      [] -> Ok(proposed)
+      _ -> Error(errors)
+    }
+  }
+}
+
+_calendar_date(text: String) -> Bool {
+  match string.split(text, "-") {
+    [year, month, day] if string.length(year) == 4 && string.length(month) == 2 && string.length(
+      day
+    ) == 2 -> {
+      let digits = string.to_list(year + month + day)
+      match #(
+        list.all(digits, fn(char) { char >= 48 && char <= 57 }),
+        int.parse(year),
+        int.parse(month),
+        int.parse(day)
+      ) {
+        #(True, Ok(year), Ok(month), Ok(day)) if year > 0 && day > 0 -> day <= _month_days(
+          year,
+          month
+        )
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+_month_days(year: Int, month: Int) -> Int {
+  match month {
+    2 -> match year % 400 == 0 || year % 4 == 0 && year % 100 != 0 {
+      True -> 29
+      False -> 28
+    }
+    4 | 6 | 9 | 11 -> 30
+    _ if month >= 1 && month <= 12 -> 31
+    _ -> 0
+  }
+}
+
+/// Start a changeset for a new record.
+changeset(proposed: record) -> Changeset(record) {
+  Changeset(None, proposed, [])
+}
+
+/// Start a changeset that updates `original` to `proposed`. Only the
+/// fields that differ are written.
+changes(original: record, proposed: record) -> Changeset(record) {
+  Changeset(Some(original), proposed, [])
+}
+
+/// Write failures preserve either the field errors or the adapter error.
+class WriteError(problem) {}
+
+/// The changes did not validate. `errors` names each field and what is
+/// wrong with it.
+class InvalidChanges(problem) is WriteError(problem) {
+  let errors: List(FieldError)
+
+  new(errors: List(FieldError)) {
+    super.new()
+    self.errors = errors
+  }
+}
+
+/// The database refused the write. `problem` is the adapter error.
+class WriteFailed(problem: problem) is WriteError(problem)
+
+/// Translate a recognized database constraint into field errors. The mapper
+/// can inspect the adapter's error and return None for unrelated failures.
+map_constraint(
+  result: Result(saved, WriteError(problem)),
+  fields_for: fn(problem) -> Option(List(FieldError))
+) -> Result(saved, WriteError(problem)) {
+  match result {
+    Error(WriteFailed(problem)) -> match fields_for(problem) {
+      Some([first, ..rest]) -> Error(InvalidChanges([first, ..rest]))
+      _ -> result
+    }
+    _ -> result
+  }
+}
+
+_persist_changes(
+  changes: Changeset(record),
+  write: fn(record) -> Result(saved, problem)
+) -> Result(saved, WriteError(problem)) {
+  match changes.result() {
+    Error(errors) -> Error(InvalidChanges(errors))
+    Ok(record) -> match write(record) {
+      Ok(saved) -> Ok(saved)
+      Error(problem) -> Error(WriteFailed(problem))
+    }
+  }
+}
+
+/// An association is a batch loader that preserves the source rows and order.
+class Association(
+  load: fn(List(source)) -> Result(List(#(source, related)), problem)
+)
+
+/// Loaded query results carry the related data explicitly.
+class Preloaded(fetch: fn() -> Result(List(#(source, related)), problem)) {
+  all() -> Result(List(#(source, related)), problem) {
+    fetch()
+  }
+
+  /// Keep earlier results and load the next association from the same source rows.
+  preload(association: Association(source, extra, problem)) -> Preloaded(
+    source,
+    #(related, extra),
+    problem
+  ) {
+    Preloaded(fn() {
+      let current = fetch()?
+      let extra = association.load(list.map(current, fn(pair) { pair.0 }))?
+      Ok(list.map(list.zip(current, extra), fn(pair) {
+        let #(#(record, related), #(_, extra)) = pair
+        #(record, #(related, extra))
+      }))
+    })
+  }
+}
+
+/// Follow a typed foreign key to an optional target.
+belongs_to_column(
+  foreign: Column(source, key),
+  target: Repository(parent, key, problem)
+) -> Association(source, Option(parent), problem) {
+  Association(fn(records) {
+    belongs_to(records, foreign.extract, target.model)
+  })
+}
+
+/// Load present foreign keys in one query. NULL keys never reach the adapter.
+belongs_to_optional(
+  foreign: Column(source, Option(key)),
+  target: Repository(parent, key, problem)
+) -> Association(source, Option(parent), problem) {
+  Association(fn(records) {
+    let keys = list.unique(list.filter_map(records, foreign.extract))
+    let found = match keys {
+      [] -> Ok([])
+      _ -> target.model.select(
+        one_of(
+          query(),
+          target.model.key_column(),
+          list.map(keys, target.model.key_value)
+        )
+      )
+    }?
+    Ok(list.map(records, fn(record) {
+      let parent = match foreign.extract(record) {
+        None -> None
+        Some(key) -> list.find(found, fn(parent) {
+          target.model.key(parent) == key
+        })
+      }
+      #(record, parent)
+    }))
+  })
+}
+
+/// Load children by their typed foreign key in one query.
+has_many_column(
+  source: Repository(parent, key, problem),
+  child: Repository(related, related_key, problem),
+  foreign: Column(related, key)
+) -> Association(parent, List(related), problem) {
+  Association(fn(records) {
+    has_many(records, source.model, child.model, foreign.name, foreign.extract)
+  })
+}
+
+/// Load an optional child. Put a unique constraint on its foreign key to
+/// enforce a one-to-one relationship.
+has_one_column(
+  source: Repository(parent, key, problem),
+  child: Repository(related, related_key, problem),
+  foreign: Column(related, key)
+) -> Association(parent, Option(related), problem) {
+  let many = has_many_column(source, child, foreign)
+  Association(fn(records) {
+    let rows = many.load(records)?
+    Ok(list.map(rows, fn(pair) { #(pair.0, list.first(pair.1)) }))
+  })
+}
+
+/// Follow a typed join model with one query for links and one for targets.
+/// Duplicate links are collapsed and targets follow the target model's order.
+many_to_many(
+  source: Repository(parent, key, problem),
+  links: Repository(link, link_key, problem),
+  from: Column(link, key),
+  to: Column(link, target_key),
+  target: Repository(related, target_key, problem)
+) -> Association(parent, List(related), problem) {
+  let linked = has_many_column(source, links, from)
+  Association(fn(records) {
+    let pairs = linked.load(records)?
+    let keys = list.unique(list.flat_map(pairs, fn(pair) {
+      list.map(pair.1, to.extract)
+    }))
+    let matches = match keys {
+      [] -> Ok([])
+      _ -> target.model.select(
+        one_of(
+          query(),
+          target.model.key_column(),
+          list.map(keys, target.model.key_value)
+        )
+      )
+    }?
+    Ok(list.map(pairs, fn(pair) {
+      let ids = list.map(pair.1, to.extract)
+      #(pair.0, list.filter(matches, fn(record) {
+        list.contains(ids, target.model.key(record))
+      }))
+    }))
+  })
+}

@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// SQL model support shared by PostgreSQL and MySQL adapters.
+
+module sql
+
+import pooka/int
+import pooka/list
+import pooka/string
+import norman
+
+enum Dialect {
+  PostgreSQL,
+  MySQL
+}
+
+/// One of the standard SQL transaction isolation statements.
+isolation_statement(level: norman.Isolation) -> Option(String) {
+  match level {
+    norman.Isolation.Default -> None
+    norman.Isolation.ReadCommitted -> Some(
+      "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+    )
+    norman.Isolation.RepeatableRead -> Some(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    )
+    norman.Isolation.Serializable -> Some(
+      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+    )
+  }
+}
+
+/// A driver executes one parameterized statement on the caller's connection.
+class Driver(
+  dialect: Dialect,
+  run: fn(String, List(norman.Value)) -> Result(
+    List(List(norman.Value)),
+    String
+  ),
+  insert_id: fn(String, List(norman.Value)) -> Result(Int, String)
+) {
+  /// Run a matched update under the adapter's connection or transaction scope.
+  matched_update(
+    select: String,
+    key: List(norman.Value),
+    update: String,
+    params: List(norman.Value)
+  ) -> Result(Bool, String) {
+    match dialect {
+      Dialect.PostgreSQL -> {
+        let rows = run(update + " RETURNING 1", params)?
+        Ok(rows != [])
+      }
+      Dialect.MySQL -> Error(
+        "This MySQL driver does not report matched updates"
+      )
+    }
+  }
+
+  with_matched_update(
+    check: fn(String, List(norman.Value), String, List(norman.Value)) -> Result(
+      Bool,
+      String
+    )
+  ) -> Driver {
+    _MatchedDriver(dialect, run, insert_id, check)
+  }
+}
+
+class _MatchedDriver is Driver {
+  let check: fn(String, List(norman.Value), String, List(norman.Value)) -> Result(
+    Bool,
+    String
+  )
+
+  new(
+    dialect: Dialect,
+    run: fn(String, List(norman.Value)) -> Result(
+      List(List(norman.Value)),
+      String
+    ),
+    insert_id: fn(String, List(norman.Value)) -> Result(Int, String),
+    check: fn(String, List(norman.Value), String, List(norman.Value)) -> Result(
+      Bool,
+      String
+    )
+  ) {
+    super.new(dialect, run, insert_id)
+    self.check = check
+  }
+
+  matched_update(
+    select: String,
+    key: List(norman.Value),
+    update: String,
+    params: List(norman.Value)
+  ) -> Result(Bool, String) {
+    check(select, key, update, params)
+  }
+}
+
+/// A column and how to bind its value from a record.
+class Column(name: String, bind: fn(record) -> norman.Value)
+
+/// A key column: how to read it from a record and bind it as a value.
+class Key(name: String, read: fn(record) -> id, bind: fn(id) -> norman.Value)
+
+/// Explicit mapping from application records to SQL rows. The key comes
+/// first in the selected row and is supplied by the application on creation.
+class Table(
+  driver: Driver,
+  name: String,
+  primary: Key(record, id),
+  columns: List(Column(record)),
+  decode: fn(List(norman.Value)) -> Result(record, String),
+  default_order: List(norman.Order),
+  generated_key: Option(fn(Int) -> Result(id, String))
+) with norman.Model(record, id, String) {
+  /// Start a scoped query from the model itself.
+  where(column: String, value: norman.Value) -> norman.Relation(
+    record,
+    id,
+    String
+  ) {
+    norman.relation(
+      Table(
+        driver,
+        name,
+        primary,
+        columns,
+        decode,
+        default_order,
+        generated_key
+      )
+    ).where(
+      column,
+      value
+    )
+  }
+
+  order(column: String, descending: Bool) -> norman.Relation(
+    record,
+    id,
+    String
+  ) {
+    norman.relation(
+      Table(
+        driver,
+        name,
+        primary,
+        columns,
+        decode,
+        default_order,
+        generated_key
+      )
+    ).order(
+      column,
+      descending
+    )
+  }
+
+  find_by(column: String, value: norman.Value) -> Result(
+    Option(record),
+    String
+  ) {
+    where(column, value).first()
+  }
+
+  all() -> Result(List(record), String) {
+    select(norman.query())
+  }
+
+  find(id: id) -> Result(Option(record), String) {
+    first(norman.equals(norman.query(), primary.name, primary.bind(id)))
+  }
+
+  insert(value: record) -> Result(Nil, String) {
+    let names = [_quote(driver.dialect, primary.name), .._columns()]
+    let marks = _marks(driver.dialect, 0, list.length(names))
+    let statement = "INSERT INTO " + _table() + " (" + string.join(names, ", ") +
+    ") VALUES (" + marks + ")"
+    let _ = driver.run(statement, [key_value(key(value)), .._values(value)])?
+    Ok(Nil)
+  }
+
+  insert_many(records: List(record), automatic: Bool) -> Result(Nil, String) {
+    let names = match automatic {
+      True -> _columns()
+      False -> [_quote(driver.dialect, primary.name), .._columns()]
+    }
+    let width = list.length(names)
+    let size = list.length(records)
+    match #(records, width) {
+      #([], _) -> Ok(Nil)
+      #([_], 0) -> {
+        let clause = match driver.dialect {
+          Dialect.PostgreSQL -> " DEFAULT VALUES"
+          Dialect.MySQL -> " () VALUES ()"
+        }
+        let _ = driver.run("INSERT INTO " + _table() + clause, [])?
+        Ok(Nil)
+      }
+      _ if norman.bulk_fits(size, width) -> {
+        let bindings = list.flat_map(records, fn(record) {
+          match automatic {
+            True -> _values(record)
+            False -> [key_value(key(record)), .._values(record)]
+          }
+        })
+        let rows = list.map(list.range(0, size), fn(index) {
+          "(" + _marks(driver.dialect, index * width, width) + ")"
+        })
+        let statement = "INSERT INTO " + _table() + " (" + string.join(
+          names,
+          ", "
+        ) +
+        ") VALUES " + string.join(rows, ", ")
+        let _ = driver.run(statement, bindings)?
+        Ok(Nil)
+      }
+      _ -> Error(
+        "Bulk insert exceeds the parameter budget or has no writable columns"
+      )
+    }
+  }
+
+  update(value: record) -> Result(Nil, String) {
+    match _columns() {
+      [] -> Ok(Nil)
+      _ -> {
+        let #(statement, params) = _update(value)
+        let _ = driver.run(statement, params)?
+        Ok(Nil)
+      }
+    }
+  }
+
+  update_matched(value: record) -> Result(Bool, String) {
+    match _columns() {
+      [] -> {
+        let matched = find(key(value))?
+        Ok(matched != None)
+      }
+      _ -> {
+        let #(statement, params) = _update(value)
+        let select = "SELECT 1 FROM " + _table() + " WHERE " +
+        _quote(driver.dialect, primary.name) + " = " + _mark(driver.dialect, 1)
+        driver.matched_update(
+          select,
+          [key_value(key(value))],
+          statement,
+          params
+        )
+      }
+    }
+  }
+
+  _update(value: record) -> #(String, List(norman.Value)) {
+    let columns = _columns()
+    let assignments = _assignments(driver.dialect, columns, 0)
+    let statement = "UPDATE " + _table() + " SET " + string.join(
+      assignments,
+      ", "
+    ) +
+    " WHERE " + _quote(driver.dialect, primary.name) + " = " +
+    _mark(driver.dialect, list.length(columns) + 1)
+    #(statement, list.append(_values(value), key_value(key(value))))
+  }
+
+  delete(id: id) -> Result(Nil, String) {
+    let statement = "DELETE FROM " + _table() + " WHERE " +
+    _quote(driver.dialect, primary.name) + " = " + _mark(driver.dialect, 1)
+    let _ = driver.run(statement, [key_value(id)])?
+    Ok(Nil)
+  }
+
+  create(value: record) -> Result(record, String) {
+    match #(driver.dialect, generated_key) {
+      #(Dialect.PostgreSQL, generated) -> {
+        let names = match generated {
+          Some(_) -> _columns()
+          None -> [_quote(driver.dialect, primary.name), .._columns()]
+        }
+        let params = match generated {
+          Some(_) -> _values(value)
+          None -> [key_value(key(value)), .._values(value)]
+        }
+        let selected = [_quote(driver.dialect, primary.name), .._columns()]
+        let statement = _insert_statement(driver.dialect, _table(), names) +
+        " RETURNING " + string.join(selected, ", ")
+        match driver.run(statement, params)? {
+          [row] -> decode(row)
+          _ -> Error("Norman expected one inserted PostgreSQL row")
+        }
+      }
+      #(Dialect.MySQL, Some(decode_key)) -> match key_value(key(value)) {
+        norman.Integer(_) -> {
+          let statement = _insert_statement(
+            driver.dialect,
+            _table(),
+            _columns()
+          )
+          let generated = driver.insert_id(statement, _values(value))?
+          let id = decode_key(generated)?
+          _read_created(id)
+        }
+        _ -> Error("MySQL generated keys require an integer column")
+      }
+      #(Dialect.MySQL, None) -> {
+        insert(value)?
+        _read_created(key(value))
+      }
+    }
+  }
+
+  /// Insert, or update every field of the row with the same key.
+  upsert(value: record) -> Result(record, String) {
+    let key_name = _quote(driver.dialect, primary.name)
+    let names = [key_name, .._columns()]
+    let params = [key_value(key(value)), .._values(value)]
+    let insert = "INSERT INTO " + _table() + " (" + string.join(names, ", ") + ") VALUES (" + _marks(
+      driver.dialect,
+      0,
+      list.length(names)
+    ) + ")"
+    let updated = match _columns() {
+      [] -> [key_name]
+      found -> found
+    }
+    match driver.dialect {
+      Dialect.PostgreSQL -> {
+        let changes = list.map(updated, fn(name) {
+          name + " = EXCLUDED." + name
+        })
+        let statement = insert + " ON CONFLICT (" + key_name + ") DO UPDATE SET " + string.join(
+          changes,
+          ", "
+        ) + " RETURNING " + string.join(names, ", ")
+        match driver.run(statement, params)? {
+          [row] -> decode(row)
+          _ -> Error("Norman expected one upserted PostgreSQL row")
+        }
+      }
+      Dialect.MySQL -> {
+        let changes = list.map(updated, fn(name) {
+          name + " = norman_new." + name
+        })
+        let statement = insert + " AS norman_new ON DUPLICATE KEY UPDATE " + string.join(
+          changes,
+          ", "
+        )
+        let _ = driver.run(statement, params)?
+        _read_created(key(value))
+      }
+    }
+  }
+
+  _read_created(id: id) -> Result(record, String) {
+    match find(id)? {
+      Some(stored) -> Ok(stored)
+      None -> Error("Norman could not read the inserted row")
+    }
+  }
+
+  select(query: norman.Query) -> Result(List(record), String) {
+    let names = [_quote(driver.dialect, primary.name), .._columns()]
+    let #(tail, params) = _select_tail(query)
+    let rows = driver.run("SELECT " + string.join(names, ", ") + tail, params)?
+    _decode(rows, decode)
+  }
+
+  first(query: norman.Query) -> Result(Option(record), String) {
+    let size = match query.limit {
+      Some(value) if value <= 0 -> 0
+      _ -> 1
+    }
+    match select(norman.limit(query, size))? {
+      [] -> Ok(None)
+      [one, .._rest] -> Ok(Some(one))
+    }
+  }
+
+  count(query: norman.Query) -> Result(Int, String) {
+    let #(tail, params) = _select_tail(query)
+    match driver.run(
+      "SELECT COUNT(*) FROM (SELECT 1" + tail + ") AS norman_count",
+      params
+    )? {
+      [[norman.Integer(value)]] -> Ok(value)
+      _ -> Error("Norman expected a single integer count")
+    }
+  }
+
+  key(value: record) -> id {
+    primary.read(value)
+  }
+
+  key_column() -> String {
+    primary.name
+  }
+
+  key_value(id: id) -> norman.Value {
+    primary.bind(id)
+  }
+
+  _table() -> String {
+    _quote(driver.dialect, name)
+  }
+
+  _columns() -> List(String) {
+    list.map(columns, fn(column) { _quote(driver.dialect, column.name) })
+  }
+
+  _values(value: record) -> List(norman.Value) {
+    list.map(columns, fn(column) { column.bind(value) })
+  }
+
+  _select_tail(query: norman.Query) -> #(String, List(norman.Value)) {
+    _select_tail_for(driver.dialect, name, default_order, query)
+  }
+}
+
+_select_tail_for(
+  dialect: Dialect,
+  table: String,
+  default_order: List(norman.Order),
+  query: norman.Query
+) -> #(String, List(norman.Value)) {
+  _select_tail_with_offset(dialect, table, default_order, query, 0)
+}
+
+_select_tail_with_offset(
+  dialect: Dialect,
+  table: String,
+  default_order: List(norman.Order),
+  query: norman.Query,
+  offset: Int
+) -> #(String, List(norman.Value)) {
+  let #(filters, params) = _conditions(dialect, query.conditions, offset)
+  let condition = match filters {
+    [] -> ""
+    _ -> " WHERE " + string.join(filters, " AND ")
+  }
+  let entries = match query.order {
+    [] -> default_order
+    order -> order
+  }
+  let order = list.map(entries, fn(entry) {
+    _quote(dialect, entry.column) + match entry.descending {
+      True -> " DESC"
+      False -> " ASC"
+    }
+  })
+  let ordering = match order {
+    [] -> ""
+    _ -> " ORDER BY " + string.join(order, ", ")
+  }
+  #(
+    " FROM " + _quote(dialect, table) + condition + ordering +
+    _window(dialect, query),
+    params
+  )
+}
+
+/// Bind a portable schema to a remote SQL driver.
+table(driver: Driver, schema: norman.Schema(record, id)) -> Result(
+  norman.Repository(record, id, String),
+  String
+) {
+  let column = schema.primary.column
+  let generated = match schema.primary.automatic {
+    False -> None
+    True -> Some(fn(id) { column.decode(norman.Integer(id)) })
+  }
+  let key = Key(column.name, column.extract, column.encode)
+  let columns = list.map(schema.fields, fn(field) {
+    Column(field.name, field.encode)
+  })
+  let names = schema.column_names()
+  let decode = fn(values) {
+    let row = _named_row(names, values)?
+    schema.decode(row)
+  }
+  let projection = norman.ProjectionSource(
+    schema.name,
+    schema.order,
+    list.map(schema.fields, fn(field) { field.name }),
+    fn(kind, left, right) { _join(driver, kind, left, right) },
+    fn(query, changes) { _write(driver, schema.name, query, changes) },
+    fn(query, names, distinct) {
+      let #(tail, params) = _select_tail_for(
+        driver.dialect,
+        schema.name,
+        schema.order,
+        query
+      )
+      let selected = string.join(
+        list.map(names, fn(name) {
+          _quote(driver.dialect, name)
+        }),
+        ", "
+      )
+      let prefix = match distinct {
+        True -> "SELECT DISTINCT "
+        False -> "SELECT "
+      }
+      let rows = driver.run(prefix + selected + tail, params)?
+      list.try_map(rows, fn(row) { _named_row(names, row) })
+    },
+    fn(query, columns, aggregate) {
+      let #(tail, params) = _select_tail_for(
+        driver.dialect,
+        schema.name,
+        schema.order,
+        query
+      )
+      let #(real_type, integer_type) = match driver.dialect {
+        Dialect.PostgreSQL -> #("DOUBLE PRECISION", "BIGINT")
+        Dialect.MySQL -> #("DOUBLE", "SIGNED")
+      }
+      let quoted = list.map(columns, fn(column) {
+        _quote(driver.dialect, column)
+      })
+      let statement = norman.aggregate_statement(
+        aggregate,
+        quoted,
+        tail,
+        real_type,
+        integer_type
+      )
+      let rows = driver.run(statement, params)?
+      let names = norman.aggregate_columns(aggregate)
+      list.try_map(rows, fn(row) { _named_row(names, row) })
+    },
+    fn(message) { message },
+    fn(message) { message },
+    None
+  )
+  let model = Table(
+    driver,
+    schema.name,
+    key,
+    columns,
+    decode,
+    schema.order,
+    generated
+  )
+  Ok(
+    norman.Repository(model, projection).with_matched_update(
+      model.update_matched
+    ).with_bulk_insert(fn(records) {
+      model.insert_many(records, schema.primary.automatic)
+    }).with_upsert(model.upsert)
+  )
+}
+
+_join(
+  driver: Driver,
+  kind: norman.JoinKind,
+  left: norman.JoinSide,
+  right: norman.JoinSide
+) -> Result(List(norman.Row), String) {
+  let dialect = driver.dialect
+  let #(left_sql, left_params) = _join_side(dialect, left, 0)
+  let #(right_sql, right_params) = _join_side(
+    dialect,
+    right,
+    list.length(left_params)
+  )
+  let statement = norman.join_sql(
+    kind,
+    left_sql,
+    right_sql,
+    _quote(dialect, left.key),
+    _quote(dialect, right.key),
+    _quote(dialect, left.selected),
+    _quote(dialect, right.selected)
+  )
+  let rows = driver.run(statement, list.concat(left_params, right_params))?
+  list.try_map(rows, fn(row) { _named_row(norman.join_columns(), row) })
+}
+
+_join_side(dialect: Dialect, side: norman.JoinSide, offset: Int) -> #(
+  String,
+  List(norman.Value)
+) {
+  let #(tail, params) = _select_tail_with_offset(
+    dialect,
+    side.table,
+    side.default_order,
+    side.query,
+    offset
+  )
+  let columns = list.map(list.unique([side.key, side.selected]), fn(name) {
+    _quote(dialect, name)
+  })
+  #("SELECT " + string.join(columns, ", ") + tail, params)
+}
+
+_write(
+  driver: Driver,
+  table: String,
+  query: norman.Query,
+  changes: Option(List(norman.WriteValue))
+) -> Result(Nil, String) {
+  let dialect = driver.dialect
+  let name = _quote(dialect, table)
+  let #(statement, values) = match changes {
+    None -> #("DELETE FROM " + name, [])
+    Some(fields) -> {
+      let names = list.map(fields, fn(field) { _quote(dialect, field.column) })
+      let assignments = _assignments(dialect, names, 0)
+      #(
+        "UPDATE " + name + " SET " + string.join(assignments, ", "),
+        list.map(fields, fn(field) { field.value })
+      )
+    }
+  }
+  let #(filters, bindings) = _conditions(
+    dialect,
+    query.conditions,
+    list.length(values)
+  )
+  let _ = driver.run(
+    statement + " WHERE " + string.join(filters, " AND "),
+    list.concat(values, bindings)
+  )?
+  Ok(Nil)
+}
+
+_insert_statement(dialect: Dialect, table: String, columns: List(String)) -> String {
+  match #(dialect, columns) {
+    #(Dialect.PostgreSQL, []) -> "INSERT INTO " + table + " DEFAULT VALUES"
+    #(Dialect.MySQL, []) -> "INSERT INTO " + table + " () VALUES ()"
+    #(_, _) -> "INSERT INTO " + table + " (" + string.join(columns, ", ") +
+    ") VALUES (" + _marks(dialect, 0, list.length(columns)) + ")"
+  }
+}
+
+_named_row(names: List(String), values: List(norman.Value)) -> Result(
+  norman.Row,
+  String
+) {
+  match list.length(names) == list.length(values) {
+    True -> Ok(norman.Row(list.zip(names, values)))
+    False -> Error("Unexpected column count")
+  }
+}
+
+/// Bind a positional mapping with primary-key ordering.
+model(
+  driver: Driver,
+  name: String,
+  key: Key(record, id),
+  columns: List(Column(record)),
+  decode: fn(List(norman.Value)) -> Result(record, String)
+) -> Table(record, id) {
+  Table(
+    driver,
+    name,
+    key,
+    columns,
+    decode,
+    [norman.Order(key.name, False)],
+    None
+  )
+}
+
+_decode(
+  rows: List(List(norman.Value)),
+  decode: fn(List(norman.Value)) -> Result(record, String)
+) -> Result(List(record), String) {
+  match rows {
+    [] -> Ok([])
+    [row, ..rest] -> {
+      let value = decode(row)?
+      let records = _decode(rest, decode)?
+      Ok([value, ..records])
+    }
+  }
+}
+
+_quote(dialect: Dialect, name: String) -> String {
+  let quote = match dialect {
+    Dialect.PostgreSQL -> "\""
+    Dialect.MySQL -> "`"
+  }
+  quote + string.replace(name, quote, quote + quote) + quote
+}
+
+_mark(dialect: Dialect, position: Int) -> String {
+  match dialect {
+    Dialect.PostgreSQL -> "$" + int.to_string(position)
+    Dialect.MySQL -> "?"
+  }
+}
+
+_marks(dialect: Dialect, offset: Int, count: Int) -> String {
+  list.range(offset, offset + count)
+  |> list.map(fn(index) { _mark(dialect, index + 1) })
+  |> string.join(", ")
+}
+
+_assignments(dialect: Dialect, columns: List(String), offset: Int) -> List(
+  String
+) {
+  match columns {
+    [] -> []
+    [column, ..rest] -> [
+      column + " = " + _mark(dialect, offset + 1),
+      .._assignments(dialect, rest, offset + 1)
+    ]
+  }
+}
+
+_conditions(dialect: Dialect, conditions: List(norman.Condition), offset: Int) -> #(
+  List(String),
+  List(norman.Value)
+) {
+  match conditions {
+    [] -> #([], [])
+    [condition, ..remaining] -> {
+      let #(clause, values) = _condition(dialect, condition, offset)
+      let #(clauses, rest) = _conditions(
+        dialect,
+        remaining,
+        offset + list.length(values)
+      )
+      #([clause, ..clauses], list.concat(values, rest))
+    }
+  }
+}
+
+_condition(dialect: Dialect, condition: norman.Condition, offset: Int) -> #(
+  String,
+  List(norman.Value)
+) {
+  match condition {
+    norman.Compare(column, norman.Operator.Equal, norman.Null()) -> #(
+      _quote(dialect, column) + " IS NULL",
+      []
+    )
+    norman.Compare(column, norman.Operator.NotEqual, norman.Null()) -> #(
+      _quote(dialect, column) + " IS NOT NULL",
+      []
+    )
+    norman.Compare(column, operator, value) -> #(
+      _quote(dialect, column) + _operator(operator) + _mark(dialect, offset + 1),
+      [value]
+    )
+    norman.Contains(column, pattern) -> #(
+      _quote(dialect, column) + " LIKE " + _mark(dialect, offset + 1) + " ESCAPE '!'",
+      [norman.Text(pattern)]
+    )
+    norman.InSubquery(column, plan) -> {
+      let #(inner, params) = _subquery(dialect, plan, offset)
+      // MySQL accepts limited SELECTs in a derived table inside IN.
+      let subquery = match dialect {
+        Dialect.MySQL -> "SELECT " + _quote(dialect, plan.column) + " FROM (" + inner + ") AS norman_subquery"
+        Dialect.PostgreSQL -> inner
+      }
+      #(_quote(dialect, column) + " IN (" + subquery + ")", params)
+    }
+    norman.ScalarComparison(column, operator, plan) -> {
+      let #(inner, params) = _subquery(dialect, plan, offset)
+      #(
+        _quote(dialect, column) + _operator(operator) + "(" + inner + ")",
+        params
+      )
+    }
+    norman.Exists(outer, column, plan, negated) -> {
+      // The inner table needs its own name only when it is the outer one.
+      let #(from, inner) = match plan.table == outer {
+        True -> #(
+          _quote(dialect, plan.table) + " AS " + _quote(
+            dialect,
+            "norman_inner"
+          ),
+          _quote(dialect, "norman_inner")
+        )
+        False -> #(_quote(dialect, plan.table), _quote(dialect, plan.table))
+      }
+      let #(filters, params) = _conditions(
+        dialect,
+        plan.query.conditions,
+        offset
+      )
+      let link = inner + "." + _quote(dialect, plan.column) + " = " + _quote(
+        dialect,
+        outer
+      ) + "." + _quote(
+        dialect,
+        column
+      )
+      let prefix = match negated {
+        True -> "NOT EXISTS (SELECT 1 FROM "
+        False -> "EXISTS (SELECT 1 FROM "
+      }
+      #(
+        prefix + from + " WHERE " + string.join(
+          list.append(filters, link),
+          " AND "
+        ) + ")",
+        params
+      )
+    }
+    norman.OneOf(_, []) -> #("1 = 0", [])
+    norman.OneOf(column, values) -> #(
+      _quote(dialect, column) + " IN (" + _marks(
+        dialect,
+        offset,
+        list.length(values)
+      ) + ")",
+      values
+    )
+  }
+}
+
+_subquery(dialect: Dialect, plan: norman.SubqueryPlan, offset: Int) -> #(
+  String,
+  List(norman.Value)
+) {
+  let #(tail, params) = _select_tail_with_offset(
+    dialect,
+    plan.table,
+    plan.default_order,
+    plan.query,
+    offset
+  )
+  #("SELECT " + _quote(dialect, plan.column) + tail, params)
+}
+
+_operator(operator: norman.Operator) -> String {
+  match operator {
+    norman.Operator.Equal -> " = "
+    norman.Operator.NotEqual -> " <> "
+    norman.Operator.Less -> " < "
+    norman.Operator.LessOrEqual -> " <= "
+    norman.Operator.Greater -> " > "
+    norman.Operator.GreaterOrEqual -> " >= "
+    norman.Operator.Like -> " LIKE "
+  }
+}
+
+_window(dialect: Dialect, query: norman.Query) -> String {
+  let offset = match query.offset > 0 {
+    True -> " OFFSET " + int.to_string(query.offset)
+    False -> ""
+  }
+  let limit = match #(query.limit, dialect) {
+    #(Some(value), _) -> " LIMIT " + int.to_string(match value > 0 {
+      True -> value
+      False -> 0
+    })
+    #(None, Dialect.MySQL) if query.offset > 0 -> " LIMIT 18446744073709551615"
+    _ -> ""
+  }
+  limit + offset
+}
